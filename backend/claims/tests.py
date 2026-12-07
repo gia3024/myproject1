@@ -136,3 +136,58 @@ class EvaluateClaimsForGameTests(TestCase):
 
         self.assertEqual(len(newly_claimed), 1)
         mock_set_hold.assert_called_once_with(game_id=game.id)
+
+    def test_first_second_and_third_house_awarded_to_distinct_tickets(self):
+        game = self._create_game()
+        Prize.objects.create(game=game, prize_type="FIRST_HOUSE", amount=1000, enabled=True)
+        Prize.objects.create(game=game, prize_type="SECOND_HOUSE", amount=700, enabled=True)
+        Prize.objects.create(game=game, prize_type="THIRD_HOUSE", amount=400, enabled=True)
+
+        Ticket.objects.create(
+            game=game,
+            ticket_number=1,
+            ticket_type=Ticket.TicketType.RANDOM,
+            ticket_data=self._ticket_data(1),
+            player_name="Alice",
+            player_phone="+15550000001",
+            status=Ticket.Status.CONFIRMED,
+        )
+        Ticket.objects.create(
+            game=game,
+            ticket_number=2,
+            ticket_type=Ticket.TicketType.RANDOM,
+            ticket_data=self._ticket_data(2),
+            player_name="Bob",
+            player_phone="+15550000002",
+            status=Ticket.Status.CONFIRMED,
+        )
+        Ticket.objects.create(
+            game=game,
+            ticket_number=3,
+            ticket_type=Ticket.TicketType.RANDOM,
+            ticket_data=self._ticket_data(3),
+            player_name="Carol",
+            player_phone="+15550000003",
+            status=Ticket.Status.CONFIRMED,
+        )
+
+        self._seed_called_numbers(game, [1])
+        first_claimed = evaluate_claims_for_game(game)
+        self.assertEqual([p.prize_type for p in first_claimed], ["FIRST_HOUSE"])
+
+        self._seed_called_numbers(game, [2])
+        second_claimed = evaluate_claims_for_game(game)
+        self.assertEqual([p.prize_type for p in second_claimed], ["SECOND_HOUSE"])
+
+        self._seed_called_numbers(game, [3])
+        third_claimed = evaluate_claims_for_game(game)
+        self.assertEqual([p.prize_type for p in third_claimed], ["THIRD_HOUSE"])
+
+        winners = {
+            winner.prize.prize_type: winner.ticket.ticket_number
+            for winner in Winner.objects.filter(game=game).select_related("prize", "ticket")
+        }
+        self.assertEqual(
+            winners,
+            {"FIRST_HOUSE": 1, "SECOND_HOUSE": 2, "THIRD_HOUSE": 3},
+        )

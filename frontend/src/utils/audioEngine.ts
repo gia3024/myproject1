@@ -6,8 +6,10 @@ type WebkitAudioWindow = Window &
 import { AudioManager } from './audioManager'
 
 type AudioUnlockListener = (unlocked: boolean) => void
+type AudioChannel = 'default' | 'voice' | 'effects' | 'music'
 type QueuedAudioPlay = {
   audio: HTMLAudioElement
+  channel: AudioChannel
   resolve: (played: boolean) => void
 }
 
@@ -36,22 +38,27 @@ const playAudioNow = async (audio: HTMLAudioElement): Promise<boolean> => {
   }
 }
 
-const queueAudioPlayback = (audio: HTMLAudioElement): Promise<boolean> =>
+const queueAudioPlayback = (
+  audio: HTMLAudioElement,
+  channel: AudioChannel = 'default',
+): Promise<boolean> =>
   new Promise((resolve) => {
-    queuedAudioPlays.push({ audio, resolve })
+    queuedAudioPlays.push({ audio, channel, resolve })
   })
 
 const flushQueuedAudioPlays = () => {
   if (!globalAudioUnlocked) return
   if (queuedAudioPlays.length === 0) return
   const pending = queuedAudioPlays.splice(0, queuedAudioPlays.length)
-  pending.forEach(({ audio, resolve }) => {
-    void (async () => {
+  // Play queued items in order, not all at once. Parallel playback was a
+  // major source of overlapping/cut-off speech after an autoplay unlock.
+  void (async () => {
+    for (const { audio, channel, resolve } of pending) {
       await resumeGlobalAudioContext()
-      const played = await playAudioNow(audio)
+      const played = await AudioManager.playElement(audio, channel)
       resolve(played)
-    })()
-  })
+    }
+  })()
 }
 
 const notifyUnlockListeners = () => {
@@ -184,25 +191,35 @@ export const initGlobalAudioUnlock = (): void => {
   // `unlockAudioFromUserGesture` when the user interacts.
 }
 
-export const playAudioElementSafely = async (audio: HTMLAudioElement): Promise<boolean> => {
+export const playAudioElementSafely = async (
+  audio: HTMLAudioElement,
+  channel: AudioChannel = 'default',
+): Promise<boolean> => {
   // Prefer centralized AudioManager for consistent playback behavior
   try {
     // ensure audio context resumed
     void resumeGlobalAudioContext()
-    const played = await AudioManager.playElement(audio)
+    const played = await AudioManager.playElement(audio, channel)
     if (played) {
       setGlobalAudioUnlocked(true)
+      return true
     }
-    return played
+    // AudioManager returns false (rather than throwing) when autoplay is
+    // still blocked. Queue the element so it is not silently lost.
+    if (!globalAudioUnlocked) {
+      void resumeGlobalAudioContext()
+      return queueAudioPlayback(audio, channel)
+    }
+    return false
   } catch {
     // fallback to legacy queue if AudioManager fails
     if (!globalAudioUnlocked) {
       void resumeGlobalAudioContext()
-      return queueAudioPlayback(audio)
+      return queueAudioPlayback(audio, channel)
     }
     const played = await playAudioNow(audio)
     if (!played && !globalAudioUnlocked) {
-      return queueAudioPlayback(audio)
+      return queueAudioPlayback(audio, channel)
     }
     return played
   }

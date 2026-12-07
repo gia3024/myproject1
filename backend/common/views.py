@@ -8,7 +8,13 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from common.services import VoiceGenerationError, build_voice_text_hash, get_or_create_voice
+from common.services import (
+    VoiceGenerationError,
+    build_voice_text_hash,
+    get_or_create_voice,
+    voice_asset_absolute_path,
+)
+from common.tenancy import get_only_active_tenant
 
 logger = logging.getLogger(__name__)
 
@@ -51,20 +57,23 @@ def _media_root() -> Path:
     return Path(settings.BASE_DIR) / "media"
 
 
-def _resolve_voice_profile(voice_type: str) -> tuple[str, str, str, str]:
+def _resolve_voice_profile(voice_type: str, tenant) -> tuple[str, str, str, str]:
     safe_voice_type = _normalize_voice_type(voice_type)
     upper = safe_voice_type.upper()
 
+    tenant_voice_id = tenant.get_voice_override(safe_voice_type) if tenant is not None else ""
     configured_voice_id = str(os.getenv(f"ELEVEN_VOICE_ID_{upper}", "")).strip()
     fallback_voice_id = str(os.getenv("ELEVEN_VOICE_ID", "")).strip()
     default_voice_id = VOICE_TYPE_DEFAULT_IDS.get(safe_voice_type, VOICE_TYPE_DEFAULT_IDS[DEFAULT_VOICE_TYPE])
-    voice_id = configured_voice_id or fallback_voice_id or default_voice_id
+    voice_id = tenant_voice_id or configured_voice_id or fallback_voice_id or default_voice_id
 
+    tenant_model_id = str(getattr(tenant, "elevenlabs_model_id", "") or "").strip() if tenant else ""
     configured_model_id = str(os.getenv(f"ELEVEN_MODEL_ID_{upper}", "")).strip()
     fallback_model_id = str(os.getenv("ELEVEN_MODEL_ID", "")).strip()
-    model_id = configured_model_id or fallback_model_id or DEFAULT_ELEVEN_MODEL_ID
+    model_id = tenant_model_id or configured_model_id or fallback_model_id or DEFAULT_ELEVEN_MODEL_ID
 
-    hash_salt = f"voice_type={safe_voice_type}|voice_id={voice_id}|model_id={model_id}"
+    tenant_id = getattr(tenant, "pk", None)
+    hash_salt = f"tenant={tenant_id}|voice_type={safe_voice_type}|voice_id={voice_id}|model_id={model_id}"
     return safe_voice_type, voice_id, model_id, hash_salt
 
 
@@ -82,8 +91,12 @@ class VoiceCacheView(APIView):
             return Response({"detail": "text is required."}, status=400)
         text = normalized_text[:MAX_VOICE_TEXT_LENGTH]
 
+        tenant = getattr(request, "tenant", None) or get_only_active_tenant()
+        if tenant is None:
+            return Response({"detail": "A tenant is required."}, status=400)
+
         voice_type = _normalize_voice_type(request.query_params.get("voice_type", DEFAULT_VOICE_TYPE))
-        voice_type, voice_id, model_id, hash_salt = _resolve_voice_profile(voice_type)
+        voice_type, voice_id, model_id, hash_salt = _resolve_voice_profile(voice_type, tenant)
         text_hash = build_voice_text_hash(text, hash_salt=hash_salt)
         requested_key = _normalize_key_fragment(request.query_params.get("key", ""))
         voice_key = requested_key or f"voice_{voice_type}_{text_hash[:32]}"
@@ -95,6 +108,8 @@ class VoiceCacheView(APIView):
                 hash_salt=hash_salt,
                 voice_id=voice_id,
                 model_id=model_id,
+                api_key=tenant.get_elevenlabs_api_key(),
+                tenant=tenant,
             )
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=400)
@@ -104,12 +119,12 @@ class VoiceCacheView(APIView):
             logger.exception("Unexpected error while creating voice asset key=%s: %s", voice_key, exc)
             return Response({"detail": "Unable to generate voice."}, status=500)
 
-        relative_path = Path("voice_assets") / f"{text_hash}.mp3"
-        absolute_path = _media_root() / relative_path
+        absolute_path = voice_asset_absolute_path(text_hash, tenant=tenant)
         if not absolute_path.exists():
             logger.error("Voice asset file missing after generation key=%s hash=%s", voice_key, text_hash)
             return Response({"detail": "Voice asset missing."}, status=500)
 
         response = FileResponse(absolute_path.open("rb"), content_type="audio/mpeg")
-        response["Cache-Control"] = "public, max-age=31536000, immutable"
+        response["Cache-Control"] = "private, max-age=3600"
+        response["Vary"] = str(getattr(settings, "TENANT_HEADER", "X-Tenant-Key"))
         return response

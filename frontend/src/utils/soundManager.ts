@@ -3,6 +3,8 @@ import {
   initGlobalAudioUnlock,
   playAudioElementSafely,
 } from '@/utils/audioEngine'
+import { getVoiceClipUrl } from '@/utils/voicePackManager'
+import { tenantHeaders } from '@/utils/tenant'
 
 export type VoiceType = 'normal' | 'savage' | 'funny' | 'dramatic' | 'female_shout'
 
@@ -52,7 +54,6 @@ const buildVoiceUrl = (text: string, voiceType: VoiceType): string => {
 
 const clampVolume = (value: number): number => Math.max(0, Math.min(1, value))
 const clampRate = (value: number): number => Math.max(0.8, Math.min(1.55, value))
-const clampPitch = (value: number): number => Math.max(0.5, Math.min(2, value))
 
 const resolveAudioPlaybackRate = (style: SpeechPlaybackStyle = {}): number => {
   const rate = Number(style.rate)
@@ -107,6 +108,56 @@ const fadeAudioVolume = (
 const wait = (ms: number) =>
   new Promise<void>((resolve) => {
     window.setTimeout(resolve, ms)
+  })
+
+/**
+ * Resolve only when the audio actually finishes (or fails/aborts).
+ * `HTMLAudioElement.play()` resolves when playback starts, not when it ends;
+ * awaiting that instead caused the next announcement/applause to cut off the
+ * current voice mid-sentence.
+ */
+const waitForAudioCompletion = (
+  audio: HTMLAudioElement,
+  controller: AbortController,
+): Promise<boolean> =>
+  new Promise((resolve) => {
+    if (audio.ended) {
+      resolve(true)
+      return
+    }
+
+    let settled = false
+    function finalize(result: boolean) {
+      if (settled) return
+      settled = true
+      audio.removeEventListener('ended', onEnded)
+      audio.removeEventListener('error', onError)
+      controller.signal.removeEventListener('abort', onAbort)
+      resolve(result)
+    }
+    function onEnded() {
+      finalize(true)
+    }
+    function onError() {
+      finalize(false)
+    }
+    function onAbort() {
+      try {
+        audio.pause()
+        audio.currentTime = 0
+      } catch {
+        // ignore
+      }
+      finalize(false)
+    }
+
+    audio.addEventListener('ended', onEnded)
+    audio.addEventListener('error', onError)
+    if (controller.signal.aborted) {
+      onAbort()
+      return
+    }
+    controller.signal.addEventListener('abort', onAbort, { once: true })
   })
 
 const getEffectContext = (): AudioContext | null => {
@@ -221,80 +272,32 @@ const playApplauseFallback = async (durationMs = 1300): Promise<boolean> => {
   return true
 }
 
-const canUseSpeechSynthesis = (): boolean =>
-  typeof window !== 'undefined' &&
-  typeof window.speechSynthesis !== 'undefined' &&
-  typeof SpeechSynthesisUtterance !== 'undefined'
-
-const selectSpeechSynthesisVoice = (voiceType: VoiceType): SpeechSynthesisVoice | null => {
-  if (!canUseSpeechSynthesis()) return null
-  const voices = window.speechSynthesis.getVoices()
-  if (!voices.length) return null
-
-  const englishVoices = voices.filter((voice) => /^en([-_]|$)/i.test(String(voice.lang || '')))
-  const candidates = englishVoices.length ? englishVoices : voices
-  if (voiceType === 'female_shout') {
-    const femaleCandidate = candidates.find((voice) =>
-      /female|zira|samantha|karen|veena|aria/i.test(`${voice.name} ${voice.voiceURI}`),
-    )
-    if (femaleCandidate) return femaleCandidate
-  }
-
-  return candidates[0] ?? null
-}
-
-const speakTextWithBrowserSynthesis = (
-  text: string,
-  voiceType: VoiceType,
+const playSpeechAudio = async (
+  audio: HTMLAudioElement,
   style: SpeechPlaybackStyle,
   controller: AbortController,
 ): Promise<boolean> => {
-  if (!canUseSpeechSynthesis()) return Promise.resolve(false)
-  if (controller.signal.aborted) return Promise.resolve(false)
+  audio.playbackRate = resolveAudioPlaybackRate(style)
+  speechAudio = audio
 
-  return new Promise((resolve) => {
-    const synth = window.speechSynthesis
-    const utterance = new SpeechSynthesisUtterance(text)
-    let settled = false
-
-    const finalize = (result: boolean) => {
-      if (settled) return
-      settled = true
-      controller.signal.removeEventListener('abort', onAbort)
-      resolve(result)
+  const finalize = () => {
+    if (speechAudio === audio) {
+      speechAudio = null
     }
+  }
 
-    const onAbort = () => {
-      try {
-        synth.cancel()
-      } catch {
-        // ignore
-      }
-      finalize(false)
-    }
+  audio.addEventListener('ended', finalize, { once: true })
+  audio.addEventListener('error', finalize, { once: true })
 
-    const rate = resolveAudioPlaybackRate(style)
-    const pitchValue = Number(style.pitch)
-    utterance.rate = rate
-    utterance.pitch = Number.isFinite(pitchValue) ? clampPitch(pitchValue) : 1
+  const played = await playAudioElementSafely(audio, 'voice')
+  if (!played) {
+    finalize()
+    return false
+  }
 
-    const selectedVoice = selectSpeechSynthesisVoice(voiceType)
-    if (selectedVoice) {
-      utterance.voice = selectedVoice
-      utterance.lang = selectedVoice.lang
-    }
-
-    utterance.onend = () => finalize(true)
-    utterance.onerror = () => finalize(false)
-    controller.signal.addEventListener('abort', onAbort, { once: true })
-
-    try {
-      synth.cancel()
-      synth.speak(utterance)
-    } catch {
-      finalize(false)
-    }
-  })
+  const completed = await waitForAudioCompletion(audio, controller)
+  finalize()
+  return completed
 }
 
 export const stopSpeaking = () => {
@@ -306,13 +309,6 @@ export const stopSpeaking = () => {
     speechAudio.pause()
     speechAudio.currentTime = 0
     speechAudio = null
-  }
-  if (canUseSpeechSynthesis()) {
-    try {
-      window.speechSynthesis.cancel()
-    } catch {
-      // ignore
-    }
   }
   clearSpeechObjectUrl()
 }
@@ -337,48 +333,87 @@ export const speakText = async (
     const response = await fetch(buildVoiceUrl(text, voiceType), {
       method: 'GET',
       credentials: 'include',
+      headers: tenantHeaders(),
       signal: controller.signal,
     })
-    if (!response.ok) {
-      return speakTextWithBrowserSynthesis(text, voiceType, style, controller)
-    }
+    if (!response.ok) return false
 
     const blob = await response.blob()
-    if (!blob.size || speechRequestController !== controller) {
-      return speakTextWithBrowserSynthesis(text, voiceType, style, controller)
-    }
+    if (!blob.size || speechRequestController !== controller) return false
 
     const objectUrl = URL.createObjectURL(blob)
     speechObjectUrl = objectUrl
 
-    const audio = new Audio(objectUrl)
-    audio.playbackRate = resolveAudioPlaybackRate(style)
-    speechAudio = audio
-
-    const finalize = () => {
-      if (speechAudio === audio) {
-        speechAudio = null
-      }
+    try {
+      const audio = new Audio(objectUrl)
+      audio.preload = 'auto'
+      return await playSpeechAudio(audio, style, controller)
+    } finally {
       clearSpeechObjectUrl()
     }
-
-    audio.onended = finalize
-    audio.onerror = finalize
-
-    const played = await playAudioElementSafely(audio)
-    if (!played) {
-      finalize()
-      return speakTextWithBrowserSynthesis(text, voiceType, style, controller)
-    }
-    return true
   } catch {
-    if (controller.signal.aborted) return false
-    return speakTextWithBrowserSynthesis(text, voiceType, style, controller)
+    return false
   } finally {
     if (speechRequestController === controller) {
       speechRequestController = null
     }
   }
+}
+
+export const speakVoiceClip = async (
+  clipUrl: string,
+  style: SpeechPlaybackStyle = {},
+): Promise<boolean> => {
+  const url = String(clipUrl || '').trim()
+  if (!url || typeof window === 'undefined') return false
+
+  initGlobalAudioUnlock()
+  stopSpeaking()
+
+  const controller = new AbortController()
+  speechRequestController = controller
+  try {
+    const audio = new Audio(url)
+    audio.preload = 'auto'
+    return await playSpeechAudio(audio, style, controller)
+  } catch {
+    return false
+  } finally {
+    if (speechRequestController === controller) {
+      speechRequestController = null
+    }
+  }
+}
+
+export const speakVoicePackClip = async (
+  mode: Parameters<typeof getVoiceClipUrl>[0],
+  clipKey: string,
+  style: SpeechPlaybackStyle = {},
+): Promise<boolean> => {
+  const clipUrl = await getVoiceClipUrl(mode, clipKey)
+  if (!clipUrl) return false
+  return speakVoiceClip(clipUrl, style)
+}
+
+/**
+ * Play a pre-generated pack clip. Only if that clip does not exist do we call
+ * the backend TTS endpoint. Browser speech synthesis is never used.
+ */
+export const speakVoicePackClipOrText = async (
+  mode: Parameters<typeof getVoiceClipUrl>[0],
+  clipKey: string,
+  fallbackText: string,
+  voiceType: VoiceType = 'normal',
+  style: SpeechPlaybackStyle = {},
+): Promise<boolean> => {
+  const clipUrl = await getVoiceClipUrl(mode, clipKey)
+  if (clipUrl) {
+    const played = await speakVoiceClip(clipUrl, style)
+    if (played) return true
+  }
+  // The clip was missing or could not be played. Use the server TTS endpoint
+  // for this exact text (never the browser speech synthesis fallback).
+  return speakText(fallbackText, voiceType, style)
 }
 
 export const queueSpeakText = (
@@ -387,6 +422,38 @@ export const queueSpeakText = (
   style: SpeechPlaybackStyle = {},
 ) => {
   speakQueue = speakQueue.catch(() => false).then(() => speakText(text, voiceType, style))
+  return speakQueue
+}
+
+export const queueSpeakVoiceClip = (
+  clipUrl: string,
+  style: SpeechPlaybackStyle = {},
+) => {
+  speakQueue = speakQueue.catch(() => false).then(() => speakVoiceClip(clipUrl, style))
+  return speakQueue
+}
+
+export const queueSpeakVoicePackClip = (
+  mode: Parameters<typeof getVoiceClipUrl>[0],
+  clipKey: string,
+  style: SpeechPlaybackStyle = {},
+) => {
+  speakQueue = speakQueue
+    .catch(() => false)
+    .then(() => speakVoicePackClip(mode, clipKey, style))
+  return speakQueue
+}
+
+export const queueSpeakVoicePackClipOrText = (
+  mode: Parameters<typeof getVoiceClipUrl>[0],
+  clipKey: string,
+  fallbackText: string,
+  voiceType: VoiceType = 'normal',
+  style: SpeechPlaybackStyle = {},
+) => {
+  speakQueue = speakQueue
+    .catch(() => false)
+    .then(() => speakVoicePackClipOrText(mode, clipKey, fallbackText, voiceType, style))
   return speakQueue
 }
 
@@ -414,7 +481,7 @@ export const playMusic = async (
   audio.volume = fadeInMs > 0 ? 0 : targetVolume
 
   try {
-    const played = await playAudioElementSafely(audio)
+    const played = await playAudioElementSafely(audio, 'music')
     if (!played) return false
     musicAudio = audio
     if (fadeInMs > 0) {
@@ -469,7 +536,7 @@ export const playEffect = async (
   audio.volume = clampVolume(options.volume ?? 1)
 
   try {
-    const played = await playAudioElementSafely(audio)
+    const played = await playAudioElementSafely(audio, 'effects')
     if (!played) return false
     effectAudio = audio
     audio.onended = () => {
@@ -501,6 +568,7 @@ export const playWinnerCue = async (): Promise<boolean> => {
 export const playWinnerSoundFlow = (
   winnerAnnouncementText: string,
   voiceType: VoiceType = 'dramatic',
+  voiceClip?: { mode: Parameters<typeof getVoiceClipUrl>[0]; clipKey: string },
 ): Promise<void> => {
   if (typeof window === 'undefined') return Promise.resolve()
 
@@ -533,7 +601,18 @@ export const playWinnerSoundFlow = (
         /* ignore */
       }
 
-      await speakText(winnerAnnouncementText, voiceType)
+      // Use the shared speech queue so the winner announcement cannot overlap
+      // a number call or a game start/end clip.
+      if (voiceClip) {
+        await queueSpeakVoicePackClipOrText(
+          voiceClip.mode,
+          voiceClip.clipKey,
+          winnerAnnouncementText,
+          voiceType,
+        )
+      } else {
+        await queueSpeakText(winnerAnnouncementText, voiceType)
+      }
 
       const applausePlayed = await playEffect('/sounds/applause.mp3', { volume: 1, interrupt: true })
       if (!applausePlayed) {

@@ -11,6 +11,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
+from common.tenancy import game_channel_group
 
 from games.models import Game, GameSettings
 
@@ -99,7 +100,7 @@ def _ticket_payload(ticket):
 
 def _broadcast_ticket_booked(game, ticket):
     channel_layer = get_channel_layer()
-    group_name = f"game_{str(game.id)}"
+    group_name = game_channel_group(game.id, tenant_id=game.tenant_id)
     payload = {
         "game_id": str(game.id),
         "ticket_id": str(ticket.id),
@@ -123,7 +124,7 @@ def _broadcast_ticket_booked(game, ticket):
 
 def _broadcast_tickets_generated(game, total_generated):
     channel_layer = get_channel_layer()
-    group_name = f"game_{str(game.id)}"
+    group_name = game_channel_group(game.id, tenant_id=game.tenant_id)
     payload = {
         "game_id": str(game.id),
         "total_generated": int(total_generated),
@@ -373,7 +374,7 @@ def _create_booking_record(*, game, player_name, booking_mode, ticket_numbers, p
 
 def _broadcast_booking_update(game, booking_payload):
     channel_layer = get_channel_layer()
-    group_name = f"game_{str(game.id)}"
+    group_name = game_channel_group(game.id, tenant_id=game.tenant_id)
     payload = {
         "game_id": str(game.id),
         "player_name": booking_payload.get("player_name", ""),
@@ -837,7 +838,11 @@ class AdminRejectBookingView(APIView):
     def post(self, request, ticket_id):
         with transaction.atomic():
             try:
-                ticket = Ticket.objects.select_for_update().get(id=ticket_id)
+                ticket = (
+                    Ticket.objects.select_for_update()
+                    .select_related("game")
+                    .get(id=ticket_id)
+                )
             except Ticket.DoesNotExist:
                 return Response({"detail": "Ticket not found."}, status=404)
 
@@ -865,6 +870,7 @@ class AdminRejectBookingView(APIView):
                 ]
             )
 
+        _broadcast_ticket_booked(ticket.game, ticket)
         return Response(_ticket_payload(ticket))
 
 

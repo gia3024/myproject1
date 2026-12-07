@@ -1,5 +1,6 @@
 import axios, { AxiosHeaders } from 'axios'
 import { REST_BASE_URL } from '@/config'
+import { tenantHeaders } from '@/utils/tenant'
 
 const normalizeBaseUrl = (value: string): string => value.replace(/\/+$/, '')
 
@@ -11,6 +12,9 @@ const UNSAFE_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 axios.defaults.withCredentials = true
 axios.defaults.xsrfCookieName = 'csrftoken'
 axios.defaults.xsrfHeaderName = 'X-CSRFToken'
+Object.entries(tenantHeaders()).forEach(([name, value]) => {
+  axios.defaults.headers.common[name] = value
+})
 
 export const getCSRFToken = (): string => {
   if (typeof document === 'undefined' || !document.cookie) return ''
@@ -32,6 +36,7 @@ const createClient = () => {
     xsrfHeaderName: 'X-CSRFToken',
     headers: {
       'Content-Type': 'application/json',
+      ...tenantHeaders(),
     },
   })
 
@@ -39,15 +44,19 @@ const createClient = () => {
     // Axios equivalent of fetch credentials: "include".
     config.withCredentials = true
 
+    const headers = AxiosHeaders.from(config.headers)
+    Object.entries(tenantHeaders()).forEach(([name, value]) => {
+      headers.set(name, value)
+    })
+
     const method = String(config.method || 'GET').toUpperCase()
     if (UNSAFE_HTTP_METHODS.has(method)) {
       const csrfToken = getCSRFToken()
       if (csrfToken) {
-        const headers = AxiosHeaders.from(config.headers)
         headers.set('X-CSRFToken', csrfToken)
-        config.headers = headers
       }
     }
+    config.headers = headers
 
     return config
   })

@@ -35,3 +35,14 @@ class IsAdminRole(BasePermission):
             return True
 
         return getattr(user, "role", None) == "ADMIN"
+
+
+class IsSuperUser(BasePermission):
+    """Restrict access strictly to platform superusers."""
+
+    message = "Superuser privileges are required to perform this action."
+
+    def has_permission(self, request, view):
+        if not IsAuthenticated().has_permission(request, view):
+            return False
+        return bool(getattr(request.user, "is_superuser", False))

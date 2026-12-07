@@ -148,7 +148,7 @@ const AnnouncementBanner = ({
         activeAudioRef.current = nextAudio
         nextAudio.pause()
         nextAudio.currentTime = 0
-        void playAudioElementSafely(nextAudio)
+        void playAudioElementSafely(nextAudio, 'effects')
       }
 
       if (activeVoiceAudioRef.current) {
@@ -170,7 +170,7 @@ const AnnouncementBanner = ({
 
         announcementVoiceAudio.onended = clearVoiceAudio
         announcementVoiceAudio.onerror = clearVoiceAudio
-        void playAudioElementSafely(announcementVoiceAudio).then((played) => {
+        void playAudioElementSafely(announcementVoiceAudio, 'voice').then((played) => {
           if (played) return
           clearVoiceAudio()
           if (voiceAnnouncement && announcementMessage) {

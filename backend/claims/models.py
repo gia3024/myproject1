@@ -1,10 +1,11 @@
 from django.db import models
 
+from common.models import TenantScopedModel
 from games.models import Game
 from tickets.models import Ticket
 
 
-class Prize(models.Model):
+class Prize(TenantScopedModel):
     class PrizeType(models.TextChoices):
         FIRST_HOUSE = "FIRST_HOUSE", "First House"
         SECOND_HOUSE = "SECOND_HOUSE", "Second House"
@@ -31,7 +32,7 @@ class Prize(models.Model):
         return f"{self.game_id} - {self.prize_type}"
 
 
-class Claim(models.Model):
+class Claim(TenantScopedModel):
     game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name="claims")
     prize = models.ForeignKey(Prize, on_delete=models.CASCADE, related_name="claims")
     ticket = models.ForeignKey(Ticket, on_delete=models.CASCADE, related_name="claims")
@@ -41,7 +42,7 @@ class Claim(models.Model):
         return f"{self.game_id} - {self.prize_id} - {self.ticket_id}"
 
 
-class Winner(models.Model):
+class Winner(TenantScopedModel):
     game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name="winners")
     prize = models.OneToOneField(Prize, on_delete=models.CASCADE, related_name="winner")
     ticket = models.ForeignKey(Ticket, on_delete=models.CASCADE, related_name="wins")

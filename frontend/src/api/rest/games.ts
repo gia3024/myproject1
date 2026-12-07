@@ -37,6 +37,17 @@ export const fetchCurrentPublicGame = async (): Promise<PublicGame | null> => {
 // Backward-compatible alias; current endpoint is the authority.
 export const fetchLatestPublicGame = fetchCurrentPublicGame
 
+export type PublicAgent = {
+  id: number
+  name: string
+  whatsapp_number: string
+}
+
+export const fetchPublicAgents = async (): Promise<PublicAgent[]> => {
+  const response = await apiClient.get<PublicAgent[]>('/games/public/agents/')
+  return response.data
+}
+
 export const fetchPublicSupportSettings = async (): Promise<PublicSupportSettings> => {
   const response = await apiClient.get<PublicSupportSettings>('/games/public/settings/')
   return response.data

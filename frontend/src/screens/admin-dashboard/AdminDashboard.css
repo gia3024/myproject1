@@ -510,16 +510,40 @@
 
 .bingo-call-banner {
   margin: 0 0 10px;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 10px;
   border: 2px solid var(--color-ffe700);
   background: linear-gradient(180deg, var(--color-ff2b3a) 0%, var(--color-a60d16) 100%);
   color: var(--color-fff);
   text-align: center;
   font-weight: 800;
-  font-size: 22px;
-  letter-spacing: 0.6px;
-  padding: 12px;
+  font-size: 18px;
+  line-height: 1.25;
+  letter-spacing: 0.4px;
+  padding: 6px 14px;
+  overflow: hidden;
   animation: bingo-pop 260ms ease-out;
+}
+
+.bingo-call-banner__text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  width: 100%;
+}
+
+.bingo-call-banner--idle {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(15, 23, 42, 0.28);
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 14px;
+  font-weight: 600;
+  animation: none;
 }
 
 .number-board-wrap {
@@ -865,8 +889,9 @@
   }
 
   .bingo-call-banner {
-    font-size: 18px;
-    padding: 10px;
+    height: 52px;
+    font-size: 15px;
+    padding: 6px 10px;
   }
 
   .pending-approve-all-btn {

@@ -6,6 +6,9 @@ import AdminDashboard from '@/screens/admin-dashboard/AdminDashboard'
 import AdminTicketView from '@/screens/admin-ticket-view/AdminTicketView'
 import AdminLogin from '@/screens/admin-login/AdminLogin'
 import AdminRouteGuard from '@/app/routes/AdminRouteGuard'
+import SuperAdminRouteGuard from '@/app/routes/SuperAdminRouteGuard'
+import SuperAdminDashboard from '@/screens/super-admin/SuperAdminDashboard'
+import SuperAdminLogin from '@/screens/super-admin/SuperAdminLogin'
 import ThemeOverlayProvider from '@/theme/ThemeProvider'
 import { ThemeProvider } from '@/theme/ThemeContext'
 import { useTheme } from '@/theme/useTheme'
@@ -37,6 +40,10 @@ function AppShell() {
           <Route path="/live" element={<LiveGame />} />
           <Route path="/finished" element={<GameFinished />} />
           <Route path="/admin/login" element={<AdminLogin />} />
+          <Route path="/super-admin/login" element={<SuperAdminLogin />} />
+          <Route path="/super-admin" element={<SuperAdminRouteGuard />}>
+            <Route index element={<SuperAdminDashboard />} />
+          </Route>
           <Route path="/admin" element={<AdminRouteGuard />}>
             <Route index element={<AdminDashboard />} />
             <Route path="run" element={<AdminDashboard />} />

@@ -1,6 +1,5 @@
 import { useEffect } from 'react'
 import confetti from 'canvas-confetti'
-import { playWinnerCue } from '@/utils/speakText'
 import './WinnerPopup.css'
 
 type WinnerPopupProps = {
@@ -44,9 +43,9 @@ const WinnerPopup = ({ visible, winnerName, prizeType, enableSound = true }: Win
       colors: ['#ff2d2d', '#ffd54f', '#ffffff', '#35d76f'],
     })
 
-    if (enableSound) {
-      void playWinnerCue()
-    }
+    // The full winner sound flow (drumroll -> speech -> applause) is owned by
+    // LiveGame. Playing another cue here caused two audio flows to fight over
+    // the same browser audio channels.
   }, [enableSound, visible, winnerName, prizeType])
 
   if (!visible) return null

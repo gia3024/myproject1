@@ -3,19 +3,12 @@ from rest_framework.exceptions import NotAuthenticated, PermissionDenied
 from rest_framework.permissions import AllowAny, BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from asgiref.sync import async_to_sync
-from channels.layers import get_channel_layer
-from django.utils import timezone
 
 from games.models import Game
-from games.services.voice_events import broadcast_winner_prize_voice_event
-from games.services.winner_pause import set_winner_announcement_hold
-from tickets.models import Ticket
 
 from .utils.evaluator import evaluate_claims_for_game
-from .models import Winner, Prize, Claim
+from .models import Winner, Prize
 from .serializers import WinnerSerializer
-from . import utils as claim_validators
 
 
 class IsAdminRole(BasePermission):
@@ -334,148 +327,3 @@ class ClaimSubmitView(APIView):
             {"detail": "Manual claims are disabled. Claims are evaluated automatically."},
             status=400,
         )
-
-        game_id = request.data.get("game_id")
-        ticket_number = request.data.get("ticket_number")
-        prize_type = request.data.get("prize_type")
-
-        if not game_id or ticket_number is None or not prize_type:
-            return Response({"detail": "game_id, ticket_number, and prize_type are required."}, status=400)
-
-        try:
-            game = Game.objects.get(id=game_id)
-        except Game.DoesNotExist:
-            return Response({"detail": "Game not found."}, status=404)
-
-        try:
-            ticket_number = int(ticket_number)
-        except (TypeError, ValueError):
-            return Response({"detail": "ticket_number must be an integer."}, status=400)
-
-        try:
-            ticket = Ticket.objects.get(game=game, ticket_number=ticket_number)
-        except Ticket.DoesNotExist:
-            return Response({"detail": "Ticket not found."}, status=404)
-
-        prize_type = str(prize_type).strip().upper()
-        try:
-            prize = Prize.objects.get(game=game, prize_type=prize_type)
-        except Prize.DoesNotExist:
-            return Response({"detail": "Prize not found for this game."}, status=404)
-
-        if prize.is_claimed:
-            return Response({"detail": "Prize already claimed."}, status=400)
-
-        if Winner.objects.filter(game=game, prize__prize_type=prize_type).exists():
-            return Response({"detail": "Prize already claimed."}, status=400)
-
-        called_numbers = set(game.called_numbers.values_list("number", flat=True))
-
-        def _row_numbers(row):
-            return [n for n in row if n is not None]
-
-        def _validate_specific_line(ticket_data, row_index):
-            rows = ticket_data.get("rows") if isinstance(ticket_data, dict) else []
-            if not isinstance(rows, list) or len(rows) <= row_index:
-                return False
-            row = rows[row_index]
-            if not isinstance(row, list):
-                return False
-            numbers = _row_numbers(row)
-            return bool(numbers) and all(n in called_numbers for n in numbers)
-
-        def _validate_quick_n(ticket_data, n):
-            rows = ticket_data.get("rows") if isinstance(ticket_data, dict) else []
-            if not isinstance(rows, list):
-                return False
-            count = 0
-            for row in rows:
-                if not isinstance(row, list):
-                    continue
-                for number in row:
-                    if number is not None and number in called_numbers:
-                        count += 1
-                        if count >= n:
-                            return True
-            return False
-
-        validators_map = {
-            "FIRST_HOUSE": claim_validators.validators.validate_full_house,
-            "SECOND_HOUSE": claim_validators.validators.validate_full_house,
-            "THIRD_HOUSE": claim_validators.validators.validate_full_house,
-            "FULL_SHEET": claim_validators.validators.validate_full_house,
-            "HALF_SHEET": claim_validators.validators.validate_half_sheet,
-            "TOP_LINE": lambda data: _validate_specific_line(data, 0),
-            "MIDDLE_LINE": lambda data: _validate_specific_line(data, 1),
-            "BOTTOM_LINE": lambda data: _validate_specific_line(data, 2),
-            "BOX": claim_validators.validators.validate_box,
-            "CORNER": claim_validators.validators.validate_corners,
-            "STAR": claim_validators.validators.validate_star,
-            "EARLY_5": claim_validators.validators.validate_early_5,
-            "QUICK_6": lambda data: _validate_quick_n(data, 6),
-            "QUICK_7": lambda data: _validate_quick_n(data, 7),
-        }
-
-        validator = validators_map.get(prize_type)
-        if validator is None:
-            return Response({"detail": "Invalid prize_type."}, status=400)
-
-        is_valid = validator(ticket.ticket_data, called_numbers) if callable(validator) and validator in (
-            claim_validators.validators.validate_full_house,
-            claim_validators.validators.validate_half_sheet,
-            claim_validators.validators.validate_box,
-            claim_validators.validators.validate_corners,
-            claim_validators.validators.validate_star,
-            claim_validators.validators.validate_early_5,
-        ) else validator(ticket.ticket_data)
-
-        if not is_valid:
-            return Response({"detail": "Invalid claim."}, status=400)
-
-        winner, created = Winner.objects.get_or_create(
-            game=game,
-            prize=prize,
-            defaults={
-                "ticket": ticket,
-                "user_id": None,
-                "username": ticket.player_name or "",
-            },
-        )
-        if not created:
-            return Response({"detail": "Prize already claimed."}, status=400)
-
-        prize.is_claimed = True
-        prize.save(update_fields=["is_claimed"])
-        Claim.objects.create(game=game, prize=prize, ticket=ticket)
-
-        winner_payload = WinnerSerializer(winner).data
-        set_winner_announcement_hold(game_id=game.id)
-
-        channel_layer = get_channel_layer()
-        async_to_sync(channel_layer.group_send)(
-            f"game_{str(game.id)}",
-            {
-                "type": "winner_announced",
-                "winner": winner_payload,
-            },
-        )
-        async_to_sync(channel_layer.group_send)(
-            f"game_{game.id}",
-            {
-                "type": "winner_broadcast",
-                "winner_id": str(winner.id),
-                "ticket_id": str(winner.ticket.id),
-                "prize_id": str(winner.prize.id),
-                "prize_name": getattr(winner.prize, "name", winner.prize.prize_type),
-                "winner_name": winner.username or winner.ticket.player_name or "",
-                "timestamp": timezone.now().isoformat(),
-            },
-        )
-        broadcast_winner_prize_voice_event(
-            game_id=game.id,
-            prize_name=getattr(winner.prize, "name", ""),
-            prize_type=winner.prize.prize_type,
-        )
-        print("Winner broadcast sent")
-
-        return Response({"winner": winner_payload})

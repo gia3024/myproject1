@@ -22,6 +22,7 @@ from django.db import transaction
 from rest_framework.views import APIView
 
 from common.permissions import IsAdminRole, is_admin_user
+from common.tenancy import channel_group_name, game_channel_group
 from .models import Agent, Announcement, Game, GameSettings
 from .serializers import AnnouncementCreateSerializer, GameMetaSerializer, GameRecreateSerializer
 from .services.voice_events import (
@@ -108,6 +109,9 @@ ANNOUNCEMENT_AUDIO_EXTENSIONS = {".webm", ".ogg", ".mp3", ".wav", ".m4a", ".aac"
 
 
 def _announcement_media_root() -> Path:
+    configured = str(getattr(settings, "MEDIA_ROOT", "") or "").strip()
+    if configured:
+        return Path(configured)
     return Path(settings.BASE_DIR) / "media"
 
 
@@ -216,7 +220,7 @@ def _mark_game_finished_if_numbers_exhausted(game):
     channel_layer = get_channel_layer()
     try:
         async_to_sync(channel_layer.group_send)(
-            f"game_{str(game.id)}",
+            game_channel_group(game.id, tenant_id=game.tenant_id),
             {
                 "type": "game_finished",
                 "status": "ENDED",
@@ -229,6 +233,7 @@ def _mark_game_finished_if_numbers_exhausted(game):
         event="game_end",
         voice_key=GAME_END_VOICE_KEY,
         voice_text=GAME_END_VOICE_TEXT,
+        tenant_id=game.tenant_id,
     )
     return True
 
@@ -410,7 +415,7 @@ def _broadcast_game_update(game, changed_fields):
     channel_layer = get_channel_layer()
     try:
         async_to_sync(channel_layer.group_send)(
-            f"game_{str(game.id)}",
+            game_channel_group(game.id, tenant_id=game.tenant_id),
             {
                 "type": "game_update",
                 "data": {
@@ -431,10 +436,11 @@ def _broadcast_game_recreated(*, original_game, new_game, reason):
         "new_game": _admin_game_payload(new_game),
     }
     channel_layer = get_channel_layer()
+    tenant_id = original_game.tenant_id
     target_groups = {
-        "global_lobby",
-        f"game_{str(original_game.id)}",
-        f"game_{str(new_game.id)}",
+        channel_group_name("global_lobby", tenant_id=tenant_id),
+        game_channel_group(original_game.id, tenant_id=tenant_id),
+        game_channel_group(new_game.id, tenant_id=tenant_id),
     }
     for group_name in target_groups:
         try:
@@ -621,11 +627,11 @@ class AdminStartGameView(APIView):
             game.calling_interval = calling_interval
             game.save(update_fields=["status", "calling_interval"])
 
-        auto_call_numbers.delay(game.id)
+        auto_call_numbers.delay(game.id, tenant_id=game.tenant_id)
         channel_layer = get_channel_layer()
         try:
             async_to_sync(channel_layer.group_send)(
-                f"game_{str(game.id)}",
+                game_channel_group(game.id, tenant_id=game.tenant_id),
                 {
                     "type": "game_started",
                     "message": "GAME_STARTED",
@@ -639,6 +645,7 @@ class AdminStartGameView(APIView):
             event="game_start",
             voice_key=GAME_START_VOICE_KEY,
             voice_text=GAME_START_VOICE_TEXT,
+            tenant_id=game.tenant_id,
         )
         _broadcast_game_update(
             game,
@@ -707,7 +714,7 @@ class AdminResumeGameView(APIView):
             game.status = Game.Status.RUNNING
             game.save(update_fields=["status"])
 
-        auto_call_numbers.delay(game.id)
+        auto_call_numbers.delay(game.id, tenant_id=game.tenant_id)
         _broadcast_game_update(
             game,
             {
@@ -775,7 +782,7 @@ class AdminCallNextNumberView(APIView):
 
         channel_layer = get_channel_layer()
         async_to_sync(channel_layer.group_send)(
-            f"game_{str(game.id)}",
+            game_channel_group(game.id, tenant_id=game.tenant_id),
             {
                 "type": "number_called",
                 "number": number,
@@ -785,7 +792,7 @@ class AdminCallNextNumberView(APIView):
 
         leaderboard_data = build_live_leaderboard(game, called_numbers)
         async_to_sync(channel_layer.group_send)(
-            f"game_{str(game.id)}",
+            game_channel_group(game.id, tenant_id=game.tenant_id),
             {
                 "type": "leaderboard_update",
                 "data": leaderboard_data,
@@ -861,7 +868,7 @@ class AdminGameAnnouncementView(APIView):
         channel_layer = get_channel_layer()
         try:
             async_to_sync(channel_layer.group_send)(
-                f"game_{str(game.id)}",
+                game_channel_group(game.id, tenant_id=game.tenant_id),
                 {
                     "type": "announcement_broadcast",
                     **payload,
@@ -954,9 +961,49 @@ class AdminGameListCreateView(APIView):
                     changed_fields["ticket_price"] = game.ticket_price
 
                 if game.total_ticket_limit != total_tickets:
+                    if game.status != Game.Status.CREATED:
+                        return Response(
+                            {"detail": "Cannot change total_tickets after the game has started."},
+                            status=400,
+                        )
+                    non_available_above = (
+                        Ticket.objects.filter(game=game, ticket_number__gt=total_tickets)
+                        .exclude(status=Ticket.Status.AVAILABLE)
+                        .exists()
+                    )
+                    if non_available_above:
+                        return Response(
+                            {"detail": "Cannot reduce total_tickets below already requested or booked tickets."},
+                            status=400,
+                        )
                     game.total_ticket_limit = total_tickets
                     update_fields.append("total_ticket_limit")
                     changed_fields["total_tickets"] = game.total_ticket_limit
+
+                    existing_numbers = set(
+                        Ticket.objects.filter(game=game).values_list("ticket_number", flat=True)
+                    )
+                    if total_tickets > len(existing_numbers):
+                        missing_tickets = [
+                            Ticket(
+                                game=game,
+                                ticket_number=num,
+                                ticket_type=Ticket.TicketType.RANDOM,
+                                ticket_data=generate_housie_ticket(),
+                                status=Ticket.Status.AVAILABLE,
+                            )
+                            for num in range(1, total_tickets + 1)
+                            if num not in existing_numbers
+                        ]
+                        if missing_tickets:
+                            Ticket.objects.bulk_create(missing_tickets)
+                            generated_count = len(missing_tickets)
+                    else:
+                        Ticket.objects.filter(
+                            game=game,
+                            ticket_number__gt=total_tickets,
+                            status=Ticket.Status.AVAILABLE,
+                        ).delete()
 
                 if calling_interval is not None and game.calling_interval != calling_interval:
                     game.calling_interval = calling_interval
@@ -989,11 +1036,26 @@ class AdminGameListCreateView(APIView):
                 _sync_latest_game_settings(game)
 
             game_payload = _admin_game_payload(game)
+            if generated_count > 0:
+                channel_layer = get_channel_layer()
+                try:
+                    async_to_sync(channel_layer.group_send)(
+                        game_channel_group(game.id, tenant_id=game.tenant_id),
+                        {
+                            "type": "tickets_generated",
+                            "data": {
+                                "game_id": str(game.id),
+                                "total_generated": generated_count,
+                            },
+                        },
+                    )
+                except Exception as exc:
+                    logger.warning("Group broadcast failed (tickets_generated): %s", str(exc))
             if changed_fields:
                 channel_layer = get_channel_layer()
                 try:
                     async_to_sync(channel_layer.group_send)(
-                        f"game_{str(game.id)}",
+                        game_channel_group(game.id, tenant_id=game.tenant_id),
                         {
                             "type": "game_update",
                             "data": {
@@ -1050,7 +1112,7 @@ class AdminGameListCreateView(APIView):
         channel_layer = get_channel_layer()
         try:
             async_to_sync(channel_layer.group_send)(
-                "global_lobby",
+                channel_group_name("global_lobby", tenant_id=game.tenant_id),
                 {
                     "type": "new_game_created",
                     "game_id": str(game.id),
@@ -1064,7 +1126,7 @@ class AdminGameListCreateView(APIView):
 
         if generated_count > 0:
             try:
-                group_name = f"game_{str(game.id)}"
+                group_name = game_channel_group(game.id, tenant_id=game.tenant_id)
                 async_to_sync(channel_layer.group_send)(
                     group_name,
                     {
@@ -1097,7 +1159,7 @@ class AdminRecreateGameView(APIView):
 
         with transaction.atomic():
             original_game = get_object_or_404(
-                Game.objects.select_for_update().select_related("agent"),
+                Game.objects.select_for_update(of=("self",)).select_related("agent"),
                 id=game_id,
             )
 
@@ -1271,7 +1333,7 @@ class AdminAgentListView(APIView):
         for game in target_games:
             try:
                 async_to_sync(channel_layer.group_send)(
-                    f"game_{str(game.id)}",
+                    game_channel_group(game.id, tenant_id=game.tenant_id),
                     {
                         "type": "game_update",
                         "data": {
@@ -1496,6 +1558,15 @@ class PublicSupportSettingsView(APIView):
                 }
             }
         )
+
+
+class PublicAgentListView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        agents = Agent.objects.filter(is_active=True).order_by("name", "id")
+        return Response([_agent_payload(agent) for agent in agents])
 
 
 class GameStateView(APIView):

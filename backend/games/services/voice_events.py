@@ -3,72 +3,64 @@ import logging
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 
-from common.services import VoiceGenerationError, get_or_create_voice
+from common.tenancy import channel_group_name, get_current_tenant
+
+from common.services import (
+    GAME_END_VOICE_TEXT,
+    GAME_START_VOICE_TEXT,
+    VoiceGenerationError,
+    build_winner_prize_voice_key,
+    build_winner_prize_voice_text,
+    get_or_create_voice,
+)
 
 logger = logging.getLogger(__name__)
 
 GAME_START_VOICE_KEY = "game_start"
 GAME_END_VOICE_KEY = "game_end"
 
-GAME_START_VOICE_TEXT = (
-    "The game is about to start. Players get ready. Today is your lucky day."
-)
-GAME_END_VOICE_TEXT = "The game has ended. Congratulations to all winners."
 
-_PRIZE_LABEL_OVERRIDES = {
-    "HALF_SHEET": "Half Sheet Bonus",
-    "FULL_SHEET": "Full Sheet Bonus",
-}
+def _resolve_event_tenant(game_id, tenant=None, tenant_id=None):
+    if tenant is not None:
+        return tenant
+    current = get_current_tenant()
+    if current is not None and (tenant_id is None or current.pk == tenant_id):
+        return current
+    from common.models import Tenant
+    from games.models import Game
 
+    if tenant_id is not None:
+        found = Tenant.objects.filter(pk=tenant_id, is_active=True).first()
+        if found is not None:
+            return found
 
-def _normalize_prize_token(value: str) -> str:
-    token = str(value or "").strip().upper().replace(" ", "_").replace("-", "_")
-    if token == "HALF_SHEET_BONUS":
-        return "HALF_SHEET"
-    if token == "FULL_SHEET_BONUS":
-        return "FULL_SHEET"
-    return token
-
-
-def _humanize_prize_label(prize_name: str = "", prize_type: str = "") -> str:
-    direct_label = str(prize_name or "").strip()
-    if direct_label:
-        return direct_label
-
-    normalized = _normalize_prize_token(prize_type)
-    if not normalized:
-        return "Prize"
-    return _PRIZE_LABEL_OVERRIDES.get(normalized, normalized.replace("_", " ").title())
+    resolved_tenant_id = (
+        Game.all_objects.filter(id=game_id).values_list("tenant_id", flat=True).first()
+    )
+    if resolved_tenant_id is not None:
+        return Tenant.objects.filter(pk=resolved_tenant_id, is_active=True).first()
+    return current
 
 
-def _prize_key_fragment(prize_name: str = "", prize_type: str = "") -> str:
-    normalized = _normalize_prize_token(prize_type)
-    if normalized:
-        return normalized.lower()
-
-    label = str(prize_name or "").strip().lower().replace(" ", "_").replace("-", "_")
-    if label:
-        return "".join(ch for ch in label if ch.isalnum() or ch == "_").strip("_") or "generic"
-    return "generic"
-
-
-def build_winner_prize_voice_key(prize_name: str = "", prize_type: str = "") -> str:
-    return f"winner_prize_{_prize_key_fragment(prize_name=prize_name, prize_type=prize_type)}"
-
-
-def build_winner_prize_voice_text(prize_name: str = "", prize_type: str = "") -> str:
-    prize_label = _humanize_prize_label(prize_name=prize_name, prize_type=prize_type)
-    return f"Congratulations players. {prize_label} prize has been won."
-
-
-def broadcast_game_voice_event(*, game_id, event: str, voice_key: str, voice_text: str):
+def broadcast_game_voice_event(
+    *,
+    game_id,
+    event: str,
+    voice_key: str,
+    voice_text: str,
+    tenant=None,
+    tenant_id=None,
+):
     safe_game_id = str(game_id)
     safe_event = str(event or "").strip()
     if not safe_game_id or not safe_event:
         return None
 
+    resolved_tenant = _resolve_event_tenant(safe_game_id, tenant=tenant, tenant_id=tenant_id)
+    resolved_tenant_id = getattr(resolved_tenant, "pk", None) or tenant_id
+
     try:
-        audio_url = get_or_create_voice(voice_key, voice_text)
+        audio_url = get_or_create_voice(voice_key, voice_text, tenant=resolved_tenant)
     except (VoiceGenerationError, ValueError) as exc:
         logger.warning(
             "Voice asset unavailable for event=%s game=%s key=%s: %s",
@@ -91,7 +83,7 @@ def broadcast_game_voice_event(*, game_id, event: str, voice_key: str, voice_tex
     channel_layer = get_channel_layer()
     try:
         async_to_sync(channel_layer.group_send)(
-            f"game_{safe_game_id}",
+            channel_group_name(f"game_{safe_game_id}", tenant_id=resolved_tenant_id),
             {
                 "type": "voice_event",
                 "event": safe_event,
@@ -110,10 +102,19 @@ def broadcast_game_voice_event(*, game_id, event: str, voice_key: str, voice_tex
     return audio_url
 
 
-def broadcast_winner_prize_voice_event(*, game_id, prize_name: str = "", prize_type: str = ""):
+def broadcast_winner_prize_voice_event(
+    *,
+    game_id,
+    prize_name: str = "",
+    prize_type: str = "",
+    tenant=None,
+    tenant_id=None,
+):
     return broadcast_game_voice_event(
         game_id=game_id,
         event="winner_prize",
         voice_key=build_winner_prize_voice_key(prize_name=prize_name, prize_type=prize_type),
         voice_text=build_winner_prize_voice_text(prize_name=prize_name, prize_type=prize_type),
+        tenant=tenant,
+        tenant_id=tenant_id,
     )

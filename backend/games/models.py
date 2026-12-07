@@ -5,6 +5,8 @@ from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models, transaction
 
+from common.models import TenantScopedModel
+
 
 whatsapp_number_validator = RegexValidator(
     regex=r"^\+?[1-9]\d{7,14}$",
@@ -12,7 +14,7 @@ whatsapp_number_validator = RegexValidator(
 )
 
 
-class Agent(models.Model):
+class Agent(TenantScopedModel):
     name = models.CharField(max_length=100)
     whatsapp_number = models.CharField(max_length=20, validators=[whatsapp_number_validator])
     is_active = models.BooleanField(default=True)
@@ -24,7 +26,7 @@ class Agent(models.Model):
         return f"{self.name} ({self.whatsapp_number})"
 
 
-class GameSettings(models.Model):
+class GameSettings(TenantScopedModel):
     game_name = models.CharField(max_length=255)
     agent_whatsapp_number = models.CharField(max_length=20, validators=[whatsapp_number_validator])
 
@@ -35,7 +37,7 @@ class GameSettings(models.Model):
         return f"{self.game_name} ({self.agent_whatsapp_number})"
 
 
-class Game(models.Model):
+class Game(TenantScopedModel):
     class Status(models.TextChoices):
         CREATED = "CREATED", "Created"
         ACTIVE = "ACTIVE", "Active"
@@ -102,12 +104,12 @@ class Game(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["is_active"],
+                fields=["tenant", "is_active"],
                 condition=models.Q(is_active=True),
                 name="unique_active_game",
             ),
             models.UniqueConstraint(
-                fields=["is_current"],
+                fields=["tenant", "is_current"],
                 condition=models.Q(
                     is_current=True,
                     status__in=["CREATED", "ACTIVE"],
@@ -120,7 +122,7 @@ class Game(models.Model):
         return f"{self.name} ({self.id}) - {self.status}"
 
 
-class CalledNumber(models.Model):
+class CalledNumber(TenantScopedModel):
     game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name="called_numbers")
     number = models.IntegerField()
     called_at = models.DateTimeField(auto_now_add=True)
@@ -134,7 +136,7 @@ class CalledNumber(models.Model):
         return f"{self.game_id} - {self.number}"
 
 
-class Announcement(models.Model):
+class Announcement(TenantScopedModel):
     game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name="announcements")
     message = models.TextField()
     audio_file = models.CharField(max_length=500, blank=True, default="")
@@ -153,7 +155,7 @@ class Announcement(models.Model):
         return f"{self.game_id} announcement @ {self.created_at.isoformat()}"
 
 
-class LobbyAnnouncement(models.Model):
+class LobbyAnnouncement(TenantScopedModel):
     lobby = models.ForeignKey(Game, on_delete=models.CASCADE, related_name="lobby_announcements")
     title = models.CharField(max_length=255)
     content = models.TextField()
@@ -221,7 +223,7 @@ class LobbyAnnouncement(models.Model):
         return f"{self.lobby_id} announcement v{self.version}"
 
 
-class LobbyAnnouncementAcceptance(models.Model):
+class LobbyAnnouncementAcceptance(TenantScopedModel):
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,

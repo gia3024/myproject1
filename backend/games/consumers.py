@@ -1,6 +1,9 @@
 import json
 
+from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncWebsocketConsumer
+
+from common.tenancy import channel_group_name, tenant_context
 
 VOICE_MODE_VALUES = {
     "CLASSIC",
@@ -22,10 +25,47 @@ VOICE_SPEED_DEFAULT = 1.0
 
 
 class GameConsumer(AsyncWebsocketConsumer):
+    @staticmethod
+    def _game_belongs_to_tenant(tenant, game_id):
+        from games.models import Game
+
+        with tenant_context(tenant):
+            return Game.objects.filter(id=game_id).exists()
+
     async def connect(self):
+        self.tenant = self.scope.get("tenant")
+        if self.tenant is None:
+            await self.close(code=4404)
+            return
+
+        self.tenant_id = self.tenant.pk
         self.game_id = str(self.scope["url_route"]["kwargs"]["game_id"])
-        self.group_name = f"game_{self.game_id}"
-        self.global_group_name = "global_lobby"
+
+        # Never let a socket subscribe to another tenant's game.
+        exists = await database_sync_to_async(self._game_belongs_to_tenant)(
+            self.tenant, self.game_id
+        )
+        if not exists:
+            await self.close(code=4404)
+            return
+
+        user = self.scope.get("user")
+        if (
+            user
+            and getattr(user, "is_authenticated", False)
+            and not getattr(user, "is_superuser", False)
+            and getattr(user, "tenant_id", None) is not None
+            and str(user.tenant_id) != str(self.tenant_id)
+        ):
+            await self.close(code=4403)
+            return
+
+        self.group_name = channel_group_name(
+            f"game_{self.game_id}", tenant_id=self.tenant_id
+        )
+        self.global_group_name = channel_group_name(
+            "global_lobby", tenant_id=self.tenant_id
+        )
         print("Consumer CONNECTED")
         print("Joining group:", self.global_group_name)
         print("Joining group:", self.group_name)
@@ -34,8 +74,10 @@ class GameConsumer(AsyncWebsocketConsumer):
         await self.accept()
 
     async def disconnect(self, close_code):
-        await self.channel_layer.group_discard(self.global_group_name, self.channel_name)
-        await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        if getattr(self, "group_name", None):
+            await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        if getattr(self, "global_group_name", None):
+            await self.channel_layer.group_discard(self.global_group_name, self.channel_name)
 
     async def receive(self, text_data=None, bytes_data=None):
         if not text_data:
@@ -294,6 +336,63 @@ class GameConsumer(AsyncWebsocketConsumer):
                     "type": "voice_event",
                     "event": event.get("event"),
                     "audio_url": event.get("audio_url"),
+                }
+            )
+        )
+
+
+class LobbyConsumer(AsyncWebsocketConsumer):
+    """Tenant-scoped global lobby channel for clients awaiting a new game."""
+
+    async def connect(self):
+        self.tenant = self.scope.get("tenant")
+        if self.tenant is None:
+            await self.close(code=4404)
+            return
+
+        self.tenant_id = self.tenant.pk
+        user = self.scope.get("user")
+        if (
+            user
+            and getattr(user, "is_authenticated", False)
+            and not getattr(user, "is_superuser", False)
+            and getattr(user, "tenant_id", None) is not None
+            and str(user.tenant_id) != str(self.tenant_id)
+        ):
+            await self.close(code=4403)
+            return
+
+        self.global_group_name = channel_group_name(
+            "global_lobby", tenant_id=self.tenant_id
+        )
+        await self.channel_layer.group_add(self.global_group_name, self.channel_name)
+        await self.accept()
+
+    async def disconnect(self, close_code):
+        if getattr(self, "global_group_name", None):
+            await self.channel_layer.group_discard(self.global_group_name, self.channel_name)
+
+    async def new_game_created(self, event):
+        payload = event.get("data", {})
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "type": "new_game_created",
+                    "game_id": event.get("game_id") or payload.get("id"),
+                    "name": event.get("name") or payload.get("name"),
+                    "active_theme": event.get("active_theme") or payload.get("active_theme"),
+                    "data": payload,
+                }
+            )
+        )
+
+    async def game_recreated(self, event):
+        payload = event.get("data", {})
+        await self.send(
+            text_data=json.dumps(
+                {
+                    "type": "game_recreated",
+                    "data": payload,
                 }
             )
         )

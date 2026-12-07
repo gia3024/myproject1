@@ -6,6 +6,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from common.permissions import IsAdminRole
 from .serializers import UserRegistrationSerializer
 
 
@@ -39,7 +40,22 @@ class LoginView(APIView):
         if user is None:
             return Response({"success": False, "detail": "Invalid credentials"}, status=400)
 
+        tenant = getattr(request, "tenant", None)
+        if (
+            tenant is not None
+            and not bool(getattr(user, "is_superuser", False))
+            and getattr(user, "tenant_id", None) is not None
+            and str(user.tenant_id) != str(tenant.pk)
+        ):
+            return Response({"success": False, "detail": "Invalid credentials"}, status=400)
+
+        if tenant is not None and not bool(getattr(user, "is_superuser", False)) and user.tenant_id is None:
+            user.tenant_id = tenant.pk
+            user.save(update_fields=["tenant"])
+
         login(request, user)
+        if tenant is not None:
+            request.session["tenant_id"] = str(tenant.pk)
         return Response({"success": True})
 
 
@@ -52,16 +68,19 @@ class LogoutView(APIView):
 
 
 class RegistrationView(APIView):
-    authentication_classes = []
-    permission_classes = [AllowAny]
+    authentication_classes = [SessionAuthentication]
+    permission_classes = [IsAdminRole]
 
     def post(self, request):
-        serializer = UserRegistrationSerializer(data=request.data)
+        serializer = UserRegistrationSerializer(
+            data=request.data,
+            context={"tenant": getattr(request, "tenant", None)},
+        )
         if not serializer.is_valid():
             return Response(serializer.errors, status=400)
 
-        user = serializer.save()
-        return Response({"username": user.username, "role": user.role})
+        user = serializer.save(tenant=getattr(request, "tenant", None))
+        return Response({"username": user.username, "role": user.role}, status=201)
 
 
 class CurrentUserView(APIView):
@@ -77,6 +96,7 @@ class CurrentUserView(APIView):
                 "id": user.id,
                 "username": user.username,
                 "role": getattr(user, "role", None),
+                "tenant": getattr(getattr(user, "tenant", None), "slug", None),
                 "is_staff": bool(getattr(user, "is_staff", False)),
                 "is_superuser": bool(getattr(user, "is_superuser", False)),
                 "is_admin": _is_admin_user(user),

@@ -4,8 +4,13 @@ import { useAnnouncementStore } from '@/app/store/announcement.store'
 import { useGameStore } from '@/app/store/game.store'
 import { type VoiceMode, useVoiceModeStore } from '@/app/store/voiceMode.store'
 import { REST_BASE_URL } from '@/config'
+import { tenantHeaders } from '@/utils/tenant'
 import { playAudioElementSafely } from '@/utils/audioEngine'
-import { queueSpeakText, type VoiceType } from '@/utils/speakText'
+import {
+  isWinnerSoundFlowActive,
+  queueSpeakVoicePackClipOrText,
+  type VoiceType,
+} from '@/utils/speakText'
 
 type GameStartedEvent = {
   type: 'game.started'
@@ -188,35 +193,10 @@ const GAME_START_FALLBACK_TEXT =
   'The game is about to start. Players get ready. Today is your lucky day.'
 const GAME_END_FALLBACK_TEXT = 'The game has ended. Congratulations to all winners.'
 
-const PRIZE_LABEL_MAP: Record<string, string> = {
-  FIRST_HOUSE: 'First Full House',
-  SECOND_HOUSE: 'Second Full House',
-  THIRD_HOUSE: 'Third Full House',
-  FULL_SHEET: 'Full Sheet Bonus',
-  FULL_SHEET_BONUS: 'Full Sheet Bonus',
-  HALF_SHEET: 'Half Sheet Bonus',
-  HALF_SHEET_BONUS: 'Half Sheet Bonus',
-  TOP_LINE: 'Top Line',
-  MIDDLE_LINE: 'Middle Line',
-  BOTTOM_LINE: 'Bottom Line',
-  BOX: 'Box Bonus',
-  CORNER: 'Corner',
-  STAR: 'Star',
-  EARLY_5: 'Early 5',
-  QUICK_6: 'Quick 6',
-  QUICK_7: 'Quick 7',
-}
-
-const normalizePrizeToken = (value: string): string =>
-  String(value || '')
-    .trim()
-    .toUpperCase()
-    .replace(/[\s-]+/g, '_')
-
-const prizeLabelFromWinnerEvent = (value: string): string => {
-  const token = normalizePrizeToken(value)
-  return PRIZE_LABEL_MAP[token] ?? (String(value || '').trim() || 'Prize')
-}
+// Known events are spoken from the player's selected voice pack. Server audio
+// for these events uses a single default voice, so playing it would override
+// the pack the admin selected.
+const PACK_MANAGED_VOICE_EVENTS = new Set(['game_start', 'game_end', 'winner_prize'])
 
 const resolveVoiceTypeForMode = (mode: VoiceMode): VoiceType => {
   if (mode === 'FEMALE_SHOUT') return 'female_shout'
@@ -260,7 +240,11 @@ const resolveMediaAudioUrl = (value: string): string => {
   }
 }
 
-export const useGameSocket = (gameId?: string): void => {
+export const useGameSocket = (
+  gameId?: string,
+  options: { lobbyFallback?: boolean } = {},
+): void => {
+  const lobbyFallback = Boolean(options.lobbyFallback)
   const applyBackendEvent = useGameStore((state) => state.applyBackendEvent)
   const replaceFromBackendState = useGameStore((state) => state.replaceFromBackendState)
   const enqueueWinnerAnnouncement = useGameStore((state) => state.enqueueWinnerAnnouncement)
@@ -317,18 +301,66 @@ export const useGameSocket = (gameId?: string): void => {
   )
 
   useEffect(() => {
-    if (!gameId) return
+    if (!gameId && !lobbyFallback) return
     let isActive = true
     let recoveryInFlight = false
     let activeVoiceAudio: HTMLAudioElement | null = null
-    const voiceEventSeenAt = new Map<string, number>()
+    let activeVoiceCleanup: (() => void) | null = null
+    const deferredVoiceListeners: Array<() => void> = []
+
+    const stopActiveVoice = () => {
+      if (activeVoiceAudio) {
+        try {
+          activeVoiceAudio.pause()
+          activeVoiceAudio.currentTime = 0
+        } catch {
+          // ignore
+        }
+        activeVoiceAudio = null
+      }
+      if (activeVoiceCleanup) {
+        const cleanup = activeVoiceCleanup
+        activeVoiceCleanup = null
+        cleanup()
+      }
+    }
+
+    // Speak a pre-generated clip from the selected pack. If a winner flow is
+    // already running, wait for it so the winner announcement is not cut off.
+    const speakPackEvent = (eventName: string, fallbackText: string) => {
+      const play = () => {
+        if (!isActive) return
+        const mode = useVoiceModeStore.getState().mode
+        void queueSpeakVoicePackClipOrText(
+          mode,
+          eventName,
+          fallbackText,
+          resolveVoiceTypeForMode(mode),
+          {
+            rate: useVoiceModeStore.getState().speed,
+            pitch: 1,
+          },
+        )
+      }
+
+      if (typeof window !== 'undefined' && isWinnerSoundFlowActive()) {
+        const handler = () => play()
+        window.addEventListener('winner-soundflow-ended', handler, { once: true })
+        deferredVoiceListeners.push(() =>
+          window.removeEventListener('winner-soundflow-ended', handler),
+        )
+        return
+      }
+      play()
+    }
 
     const recoverState = async () => {
-      if (recoveryInFlight || !isActive) return
+      if (!gameId || recoveryInFlight || !isActive) return
       recoveryInFlight = true
       try {
         const response = await fetch(`${REST_BASE_URL}/api/games/${gameId}/state/`, {
           credentials: 'include',
+          headers: tenantHeaders(),
         })
         if (!response.ok || !isActive) return
         const payload = (await response.json()) as GameStateResponse
@@ -342,7 +374,11 @@ export const useGameSocket = (gameId?: string): void => {
       }
     }
 
-    socketManager.connect(gameId)
+    if (gameId) {
+      socketManager.connect(gameId)
+    } else {
+      socketManager.connectLobby()
+    }
 
     const unsubs = [
       socketManager.subscribe('*', (event: unknown) => {
@@ -353,17 +389,7 @@ export const useGameSocket = (gameId?: string): void => {
       }),
       socketManager.subscribe('game.started', (event: unknown) => {
         applyBackendEvent(event as EngineSocketEvent)
-        const scheduledAt = Date.now()
-        window.setTimeout(() => {
-          if (!isActive) return
-          const seenAt = voiceEventSeenAt.get('game_start') ?? 0
-          if (seenAt >= scheduledAt) return
-          const mode = useVoiceModeStore.getState().mode
-          void queueSpeakText(GAME_START_FALLBACK_TEXT, resolveVoiceTypeForMode(mode), {
-            rate: useVoiceModeStore.getState().speed,
-            pitch: 1,
-          })
-        }, 1400)
+        speakPackEvent('game_start', GAME_START_FALLBACK_TEXT)
       }),
       socketManager.subscribe('number.called', (event: unknown) => {
         if (!isNumberCalledEvent(event)) return
@@ -371,17 +397,7 @@ export const useGameSocket = (gameId?: string): void => {
       }),
       socketManager.subscribe('game.finished', (event: unknown) => {
         applyBackendEvent(event as EngineSocketEvent)
-        const scheduledAt = Date.now()
-        window.setTimeout(() => {
-          if (!isActive) return
-          const seenAt = voiceEventSeenAt.get('game_end') ?? 0
-          if (seenAt >= scheduledAt) return
-          const mode = useVoiceModeStore.getState().mode
-          void queueSpeakText(GAME_END_FALLBACK_TEXT, resolveVoiceTypeForMode(mode), {
-            rate: useVoiceModeStore.getState().speed,
-            pitch: 1,
-          })
-        }, 1400)
+        speakPackEvent('game_end', GAME_END_FALLBACK_TEXT)
       }),
       socketManager.subscribe('winner.announced', (event: unknown) => {
         if (!isWinnerAnnouncedEvent(event)) return
@@ -398,19 +414,9 @@ export const useGameSocket = (gameId?: string): void => {
           winnerName: event.winner_name,
           timestamp: event.timestamp,
         })
-        const prizeLabel = prizeLabelFromWinnerEvent(event.prize_name)
-        const fallbackText = `Congratulations players. ${prizeLabel} prize has been won.`
-        const scheduledAt = Date.now()
-        window.setTimeout(() => {
-          if (!isActive) return
-          const seenAt = voiceEventSeenAt.get('winner_prize') ?? 0
-          if (seenAt >= scheduledAt) return
-          const mode = useVoiceModeStore.getState().mode
-          void queueSpeakText(fallbackText, resolveVoiceTypeForMode(mode), {
-            rate: useVoiceModeStore.getState().speed,
-            pitch: 1,
-          })
-        }, 900)
+        // The winner sound flow is owned by LiveGame (drumroll -> pack speech
+        // -> applause). Scheduling another voice here caused duplicate/racing
+        // announcements.
       }),
       socketManager.subscribe('announcement', (event: unknown) => {
         if (!isAnnouncementEvent(event)) return
@@ -441,33 +447,29 @@ export const useGameSocket = (gameId?: string): void => {
       socketManager.subscribe('voice_event', (event: unknown) => {
         if (!isVoiceEventSocketPayload(event)) return
         const eventName = String(event.event || '').trim()
-        if (eventName) {
-          voiceEventSeenAt.set(eventName, Date.now())
-        }
+
+        // game_start/game_end are spoken from the local pack when the state
+        // event arrives; winner_prize is spoken by LiveGame's winner flow.
+        // Server audio for these uses one default voice, so ignore it.
+        if (PACK_MANAGED_VOICE_EVENTS.has(eventName)) return
+
         const mediaUrl = resolveMediaAudioUrl(event.audio_url)
         if (!mediaUrl) return
 
-        if (activeVoiceAudio) {
-          activeVoiceAudio.pause()
-          activeVoiceAudio.currentTime = 0
-          activeVoiceAudio = null
-        }
+        // End the previous voice item first, otherwise its "ended" event is
+        // never emitted and useBingoCaller stays blocked forever.
+        stopActiveVoice()
 
         const audio = new Audio(mediaUrl)
         audio.preload = 'auto'
         activeVoiceAudio = audio
-        try {
-          window.dispatchEvent(
-            new CustomEvent('voice-event-playback-started', {
-              detail: { event: eventName || 'voice_event' },
-            }),
-          )
-        } catch {
-          // ignore
-        }
+
         const clearActiveAudio = () => {
           if (activeVoiceAudio === audio) {
             activeVoiceAudio = null
+          }
+          if (activeVoiceCleanup === clearActiveAudio) {
+            activeVoiceCleanup = null
           }
           try {
             window.dispatchEvent(
@@ -479,9 +481,27 @@ export const useGameSocket = (gameId?: string): void => {
             // ignore
           }
         }
+        activeVoiceCleanup = clearActiveAudio
         audio.onended = clearActiveAudio
         audio.onerror = clearActiveAudio
-        void playAudioElementSafely(audio)
+
+        try {
+          window.dispatchEvent(
+            new CustomEvent('voice-event-playback-started', {
+              detail: { event: eventName || 'voice_event' },
+            }),
+          )
+        } catch {
+          // ignore
+        }
+
+        void playAudioElementSafely(audio, 'voice').then((played) => {
+          if (!played) {
+            // Autoplay/HTTP failure does not fire `onerror`; without this the
+            // caller would wait for an "ended" event that never arrives.
+            clearActiveAudio()
+          }
+        })
       }),
       socketManager.on('reconnect', () => {
         void recoverState()
@@ -492,15 +512,13 @@ export const useGameSocket = (gameId?: string): void => {
     return () => {
       isActive = false
       unsubs.forEach((unsubscribe) => unsubscribe())
-      if (activeVoiceAudio) {
-        activeVoiceAudio.pause()
-        activeVoiceAudio.currentTime = 0
-        activeVoiceAudio = null
-      }
+      deferredVoiceListeners.forEach((removeListener) => removeListener())
+      stopActiveVoice()
       socketManager.disconnect()
     }
   }, [
     gameId,
+    lobbyFallback,
     applyBackendEvent,
     replaceFromBackendState,
     enqueueWinnerAnnouncement,

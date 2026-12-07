@@ -344,3 +344,309 @@
     grid-template-columns: 1fr;
   }
 }
+
+.lobby-shell--flex {
+  min-height: 100vh;
+  padding: 10px 10px 28px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  background: transparent;
+}
+
+.lobby-panel--transparent {
+  width: 100%;
+  max-width: 1100px;
+  margin: 0;
+  background: transparent;
+  border: none;
+  backdrop-filter: none;
+  padding: 0;
+  border-radius: 0;
+}
+
+.lobby-hero-banner {
+  position: relative;
+  width: 100%;
+  min-height: clamp(110px, 18vw, 260px);
+  border-radius: 10px;
+  overflow: hidden;
+  background-size: cover;
+  background-position: center;
+  margin-bottom: 10px;
+}
+
+.lobby-hero-banner__overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px clamp(14px, 4vw, 42px) 10px clamp(88px, 18vw, 290px);
+}
+
+.lobby-hero-banner__title {
+  width: 100%;
+  text-align: center;
+  color: #ffffff;
+  font-weight: 800;
+  font-size: clamp(16px, 3vw, 46px);
+  letter-spacing: 0.5px;
+  line-height: 1.15;
+  text-shadow: 0 3px 12px rgba(0, 0, 0, 0.78);
+  text-transform: uppercase;
+  word-break: break-word;
+}
+
+.lobby-top-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lobby-top-btn {
+  border: 3px solid #6b6b6b;
+  border-radius: 10px;
+  color: #fff;
+  font-size: clamp(14px, 2.2vw, 28px);
+  font-weight: 700;
+  padding: 12px 8px;
+  cursor: pointer;
+  text-align: center;
+}
+
+.lobby-top-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.lobby-top-btn--whatsapp {
+  background: #008b10;
+}
+
+.lobby-top-btn--sound {
+  background: #111;
+}
+
+.lobby-top-btn--agents {
+  background: #f20f0f;
+}
+
+.check-title--hero {
+  display: block;
+  margin: 22px auto 0;
+  width: min(900px, 100%);
+  min-height: clamp(110px, 22vw, 210px);
+  border-radius: 8px;
+  border: none;
+  background: #000;
+  color: #ff0f0f;
+  font-size: clamp(26px, 5.5vw, 76px);
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: 1px;
+  text-shadow: 0 0 18px rgba(255, 0, 0, 0.95);
+  cursor: pointer;
+  padding: 18px 14px;
+}
+
+.check-title--hero:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.lobby-countdown-card {
+  margin: 22px auto 0;
+  width: min(900px, 100%);
+  background: #efefef;
+  border-radius: 0 0 24px 24px;
+  text-align: center;
+  padding: 20px 12px 28px;
+}
+
+.lobby-countdown-card__clock {
+  color: #000;
+  font-size: clamp(44px, 11vw, 150px);
+  line-height: 1;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.lobby-countdown-card__date {
+  margin-top: 14px;
+  color: #111;
+  font-size: clamp(18px, 3.8vw, 48px);
+  font-weight: 500;
+  line-height: 1.15;
+}
+
+.lobby-status-pill {
+  margin: 12px auto 0;
+  width: min(900px, 100%);
+  border-radius: 12px;
+  border: 2px solid #6b6b6b;
+  background: #ffffff;
+  color: #111;
+  text-align: center;
+  padding: 10px 12px;
+  font-weight: 700;
+  font-size: clamp(15px, 2vw, 26px);
+}
+
+.lobby-enter-live-cta {
+  display: block;
+  margin: 10px auto 0;
+  width: min(900px, 100%);
+  border: none;
+  border-radius: 12px;
+  background: #111;
+  color: #fff;
+  text-align: center;
+  padding: 12px 14px;
+  font-weight: 800;
+  font-size: clamp(16px, 2.1vw, 28px);
+  cursor: pointer;
+}
+
+.lobby-enter-live-cta:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.lobby-notice-card {
+  margin: 12px auto 0;
+  width: min(900px, 100%);
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 2px solid #29b34a;
+  background: #fff;
+  color: #111;
+  font-weight: 600;
+  display: grid;
+  gap: 8px;
+}
+
+.lobby-whatsapp-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #008b10;
+  color: #fff;
+  font-weight: 800;
+  text-decoration: none;
+  padding: 10px 14px;
+  border-radius: 8px;
+  text-align: center;
+}
+
+.lobby-booking-stats {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.lobby-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(0, 0, 0, 0.58);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+}
+
+.lobby-agent-modal {
+  width: min(520px, 100%);
+  max-height: 85vh;
+  overflow-y: auto;
+  border-radius: 14px;
+  border: 3px solid #ffd400;
+  background: #10164a;
+  color: #fff;
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.5);
+}
+
+.lobby-agent-modal__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.lobby-agent-modal__header h2 {
+  margin: 0;
+  font-size: 20px;
+}
+
+.lobby-agent-modal__header button {
+  background: transparent;
+  border: none;
+  color: #fff;
+  font-size: 20px;
+  cursor: pointer;
+}
+
+.lobby-agent-modal__body {
+  padding: 14px 16px;
+}
+
+.lobby-agent-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.lobby-agent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.lobby-agent-row > div {
+  display: grid;
+  gap: 2px;
+}
+
+.lobby-agent-row span {
+  font-size: 13px;
+  color: #d6deff;
+}
+
+.lobby-agent-whatsapp {
+  background: #008b10;
+  color: #fff;
+  text-decoration: none;
+  font-weight: 700;
+  padding: 8px 12px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .lobby-hero-banner__overlay {
+    padding: 8px 12px 8px 72px;
+  }
+
+  .lobby-top-actions {
+    gap: 6px;
+  }
+
+  .lobby-top-btn {
+    font-size: 13px;
+    padding: 10px 6px;
+  }
+
+  .lobby-booking-stats {
+    grid-template-columns: 1fr;
+  }
+}

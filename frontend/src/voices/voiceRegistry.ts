@@ -16,7 +16,7 @@ const classicVoiceProfile: VoiceProfile = {
   preferredVoicePattern: defaultVoicePattern,
   resolveSpeechText: (_number, baseText) => baseText,
   resolveStyle: () => ({
-    rate: 0.95,
+    rate: 1.08,
     pitch: 1,
   }),
 }

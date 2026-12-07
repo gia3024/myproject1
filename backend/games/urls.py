@@ -24,6 +24,7 @@ from .views import (
     GameSummaryView,
     GameTicketsView,
     LatestPublicGameView,
+    PublicAgentListView,
     PublicGameListView,
 )
 
@@ -34,6 +35,7 @@ urlpatterns = [
     path("meta/", GameMetaView.as_view(), name="game-meta"),
     path("admin/agents/", AdminAgentListView.as_view(), name="admin-agent-list"),
     path("public/", PublicGameListView.as_view(), name="public-game-list"),
+    path("public/agents/", PublicAgentListView.as_view(), name="public-agent-list"),
     path("public/current/", CurrentPublicGameView.as_view(), name="public-game-current"),
     path("public/settings/", PublicSupportSettingsView.as_view(), name="public-support-settings"),
     path("public/latest/", LatestPublicGameView.as_view(), name="public-game-latest"),

@@ -56,7 +56,17 @@ Edit `.env`:
 - `DJANGO_CORS_ALLOWED_ORIGINS`: set your HTTPS frontend origin(s).
 - `DJANGO_CSRF_TRUSTED_ORIGINS`: set same HTTPS origin(s).
 - `NGINX_PORT`: usually `80`.
-- `ELEVEN_API_KEY`: optional but recommended for premium voice output.
+- `ELEVEN_API_KEY`: optional platform fallback; per-tenant keys can be stored with `manage_tenant`.
+- `TENANT_REQUIRE_RESOLUTION`: keep `True` in production so unmapped hosts are rejected.
+- `TENANT_DYNAMIC_HOSTS`: keep `True` to add client domains at runtime without editing `DJANGO_ALLOWED_HOSTS`.
+
+After the stack is up, create each customer tenant and map its domains:
+
+```bash
+docker compose exec backend python manage.py manage_tenant \
+  --slug acme --name "Acme Bingo" --domain acme.example --api-key <key>
+docker compose exec backend python manage.py generate_voice_packs --tenant acme --all
+```
 
 ## 5. Start Production Stack
 
