@@ -28,6 +28,7 @@ urlpatterns = [
     path('api/admin/game/<uuid:game_id>/recreate/', AdminRecreateGameView.as_view(), name='admin-game-recreate'),
     path('api/admin/game/<uuid:game_id>/recreate', AdminRecreateGameView.as_view(), name='admin-game-recreate-no-slash'),
     path('api/', include('common.urls')),
+    path('api/super-admin/', include('common.super_admin_urls')),
     path('api/admin/tickets/', include('tickets.admin_urls')),
     path('api/users/', include('users.urls')),
     path('api/tickets/', include('tickets.urls')),

@@ -34,6 +34,7 @@ import {
 import { formatDateTimeInIST } from '@/utils/dateTime'
 import { playWinnerSoundFlow } from '@/utils/speakText'
 import type { VoiceType } from '@/utils/soundManager'
+import { preloadVoicePack } from '@/utils/voicePackManager'
 import './LiveGame.css'
 
 const PRIZE_LABEL_MAP: Record<string, string> = {
@@ -61,14 +62,24 @@ type GameRecreatedSocketPayload = {
   reason?: string
 }
 
+// Winner broadcasts may carry either the stored prize type (FIRST_HOUSE) or the
+// human label (First Full House). Map both to the canonical token used by the
+// PRIZE_LABEL_MAP and the voice-pack clip keys.
+const PRIZE_TYPE_ALIASES: Record<string, string> = {
+  FIRST_FULL_HOUSE: 'FIRST_HOUSE',
+  SECOND_FULL_HOUSE: 'SECOND_HOUSE',
+  THIRD_FULL_HOUSE: 'THIRD_HOUSE',
+  FULL_SHEET_BONUS: 'FULL_SHEET',
+  HALF_SHEET_BONUS: 'HALF_SHEET',
+  BOX_BONUS: 'BOX',
+}
+
 const normalizePrizeType = (value: string | null | undefined): string => {
   const normalized = String(value ?? '')
     .trim()
     .toUpperCase()
     .replace(/[\s-]+/g, '_')
-  if (normalized === 'HALF_SHEET_BONUS') return 'HALF_SHEET'
-  if (normalized === 'FULL_SHEET_BONUS') return 'FULL_SHEET'
-  return normalized
+  return PRIZE_TYPE_ALIASES[normalized] ?? normalized
 }
 
 const resolveVoiceTypeForMode = (mode: VoiceMode): VoiceType => {
@@ -189,7 +200,7 @@ const LiveGame = () => {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [gameUpdatedBanner, setGameUpdatedBanner] = useState('')
-  const [soundEnabled] = useState<boolean>(() => {
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true
     return window.localStorage.getItem('housie_player_sound_enabled') !== '0'
   })
@@ -234,6 +245,8 @@ const LiveGame = () => {
   const {
     announcement: bingoAnnouncement,
     audioBlockedMessage,
+    audioUnlocked,
+    unlockAudio,
   } = useBingoCaller({ soundEnabled })
   const voiceMode = useVoiceModeStore((state) => state.mode)
 
@@ -266,14 +279,41 @@ const LiveGame = () => {
 
   useGameSocket(selectedGameId || undefined)
 
+  useEffect(() => {
+    // Download the selected pack in the background. Number calls use the
+    // already-cached clip, so gameplay never waits for ElevenLabs.
+    void preloadVoicePack(voiceMode)
+  }, [voiceMode])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    window.localStorage.setItem('housie_player_sound_enabled', soundEnabled ? '1' : '0')
+  }, [soundEnabled])
+
+  const handleToggleSound = useCallback(() => {
+    setSoundEnabled((previous) => {
+      const next = !previous
+      if (next) {
+        void unlockAudio()
+      }
+      return next
+    })
+  }, [unlockAudio])
+
   const handleWinnerAnnouncement = useCallback(async (winnerName: string, prizeType: string) => {
     const normalizedWinnerName = winnerName.trim() || 'Player'
     const normalizedPrizeType = prizeType.trim() || 'Prize'
     const prizeLabel = PRIZE_LABEL_MAP[normalizePrizeType(normalizedPrizeType)] ?? normalizedPrizeType
     const announcement = `Congratulations players. ${prizeLabel} prize has been won.`
-    const soundPromise = playWinnerSoundFlow(announcement, resolveVoiceTypeForMode(voiceMode)).catch(
-      () => undefined,
-    )
+    const normalizedPrizeKey = normalizePrizeType(normalizedPrizeType) || 'GENERIC'
+    const soundPromise = playWinnerSoundFlow(
+      announcement,
+      resolveVoiceTypeForMode(voiceMode),
+      {
+        mode: voiceMode,
+        clipKey: `winner_${normalizedPrizeKey}`,
+      },
+    ).catch(() => undefined)
 
     if (winnerFreezeTimerRef.current) {
       window.clearTimeout(winnerFreezeTimerRef.current)
@@ -681,6 +721,14 @@ const LiveGame = () => {
         <div className="live-header-top">
           <h1>{selectedGame?.name || summary?.game.name || 'Live Tambola'}</h1>
           <div className="live-header-actions">
+            <button type="button" className="ghost-btn" onClick={handleToggleSound}>
+              Sound: {soundEnabled ? 'ON' : 'OFF'}
+            </button>
+            {soundEnabled && !audioUnlocked && (
+              <button type="button" className="primary-btn" onClick={() => void unlockAudio()}>
+                Enable Sound
+              </button>
+            )}
             <button type="button" className="ghost-btn" onClick={() => navigate('/')}>
               Lobby
             </button>

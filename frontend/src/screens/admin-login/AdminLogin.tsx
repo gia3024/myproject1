@@ -1,12 +1,13 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useLocation } from 'react-router-dom'
 import { fetchCurrentUser } from '@/api/rest/auth'
 import { adminApiClient } from '@/api/rest/client'
 import './AdminLogin.css'
 
 const AdminLogin = () => {
   const navigate = useNavigate()
+  const location = useLocation()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
@@ -35,7 +36,9 @@ const AdminLogin = () => {
           setError('You are logged in but do not have admin access.')
           return
         }
-        navigate('/admin', { replace: true })
+        const fromPath = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname
+        const targetPath = fromPath && fromPath.startsWith('/') ? fromPath : '/admin'
+        navigate(targetPath, { replace: true })
       } else {
         setError('Invalid credentials')
       }

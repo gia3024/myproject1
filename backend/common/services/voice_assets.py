@@ -8,6 +8,7 @@ from django.conf import settings
 from django.db import IntegrityError, transaction
 
 from common.models import VoiceAsset
+from common.tenancy import get_current_tenant, get_only_active_tenant
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,16 @@ def normalize_voice_hash_salt(value: str) -> str:
     return " ".join(str(value or "").split()).strip()
 
 
+def resolve_voice_tenant(tenant=None):
+    """Return an explicit tenant, the request tenant, or the only tenant."""
+    resolved = tenant or get_current_tenant()
+    if resolved is None:
+        resolved = get_only_active_tenant()
+    if resolved is None:
+        raise ValueError("A tenant is required for voice generation.")
+    return resolved
+
+
 def build_voice_text_hash(text: str, *, hash_salt: str = "") -> str:
     normalized_text = normalize_voice_text(text)
     normalized_hash_salt = normalize_voice_hash_salt(hash_salt)
@@ -47,12 +58,21 @@ def _media_root() -> Path:
     return Path(settings.BASE_DIR) / "media"
 
 
-def _voice_relative_path(text_hash: str) -> str:
-    return f"voice_assets/{text_hash}.mp3"
+def get_voice_relative_path(text_hash: str, tenant=None, *, shared: bool = False) -> str:
+    if shared:
+        return f"voice_assets/shared/{text_hash}.mp3"
+    tenant = resolve_voice_tenant(tenant)
+    return f"voice_assets/tenant_{tenant.pk}/{text_hash}.mp3"
 
 
-def _voice_absolute_path(text_hash: str) -> Path:
-    return _media_root() / _voice_relative_path(text_hash)
+def voice_asset_absolute_path(text_hash: str, tenant=None, *, shared: bool = False) -> Path:
+    return _media_root() / get_voice_relative_path(text_hash, tenant=tenant, shared=shared)
+
+
+def _voice_scope_filters(*, tenant=None, shared: bool = False) -> dict:
+    if shared:
+        return {"is_shared": True, "tenant__isnull": True}
+    return {"is_shared": False, "tenant": tenant}
 
 
 def _voice_public_url(relative_path: str) -> str:
@@ -95,15 +115,16 @@ def _generate_audio_bytes_with_elevenlabs(
     voice_id: str | None = None,
     model_id: str | None = None,
     voice_settings: dict | None = None,
+    api_key: str | None = None,
 ) -> bytes:
     try:
         import requests
     except ImportError as exc:
         raise VoiceGenerationError("requests library is required for ElevenLabs integration.") from exc
 
-    api_key = str(os.getenv("ELEVEN_API_KEY", "")).strip()
-    if not api_key:
-        raise VoiceGenerationError("ELEVEN_API_KEY is not configured.")
+    resolved_api_key = str(api_key or "").strip() or str(os.getenv("ELEVEN_API_KEY", "")).strip()
+    if not resolved_api_key:
+        raise VoiceGenerationError("ELEVEN_API_KEY is not configured for this tenant.")
 
     resolved_voice_id = str(voice_id or "").strip() or str(
         os.getenv("ELEVEN_VOICE_ID", ELEVEN_DEFAULT_VOICE_ID)
@@ -119,7 +140,7 @@ def _generate_audio_bytes_with_elevenlabs(
     if isinstance(voice_settings, dict) and voice_settings:
         payload["voice_settings"] = voice_settings
     headers = {
-        "xi-api-key": api_key,
+        "xi-api-key": resolved_api_key,
         "Content-Type": "application/json",
         "Accept": "audio/mpeg",
     }
@@ -152,11 +173,91 @@ def _generate_audio_bytes_with_elevenlabs(
     return audio_bytes
 
 
-def _recover_asset_for_race(*, key: str, text_hash: str):
-    asset = VoiceAsset.objects.select_for_update().filter(hash=text_hash).first()
+def _recover_asset_for_race(*, tenant=None, shared: bool = False, key: str, text_hash: str):
+    queryset = VoiceAsset.all_objects.select_for_update().filter(
+        **_voice_scope_filters(tenant=tenant, shared=shared)
+    )
+    asset = queryset.filter(hash=text_hash).first()
     if asset is not None:
         return asset
-    return VoiceAsset.objects.select_for_update().filter(key=key).first()
+    return queryset.filter(key=key).first()
+
+
+def get_existing_voice_urls(
+    texts: dict[str, str],
+    *,
+    hash_salt: str = "",
+    tenant=None,
+    shared: bool = False,
+) -> dict[str, str]:
+    """Return clip_key -> public URL for already generated, on-disk clips.
+
+    This intentionally never calls ElevenLabs.  It is used by the voice-pack
+    manifest so a page load cannot block on audio generation.
+    """
+    resolved_tenant = None if shared else resolve_voice_tenant(tenant)
+    normalized_hash_salt = normalize_voice_hash_salt(hash_salt)
+    clip_hashes: dict[str, str] = {}
+    for clip_key, text in texts.items():
+        normalized_text = normalize_voice_text(text)
+        if not normalized_text:
+            continue
+        clip_hashes[str(clip_key)] = build_voice_text_hash(
+            normalized_text,
+            hash_salt=normalized_hash_salt,
+        )
+
+    if not clip_hashes:
+        return {}
+
+    assets = VoiceAsset.all_objects.filter(
+        **_voice_scope_filters(tenant=resolved_tenant, shared=shared),
+        hash__in=set(clip_hashes.values()),
+    )
+    assets_by_hash = {asset.hash: asset for asset in assets}
+    urls: dict[str, str] = {}
+
+    for clip_key, text_hash in clip_hashes.items():
+        asset = assets_by_hash.get(text_hash)
+        if asset is None:
+            continue
+        absolute_path = _safe_absolute_path_for_relative(asset.audio_file.name)
+        if absolute_path is None or not absolute_path.exists():
+            continue
+        urls[clip_key] = _voice_public_url(asset.audio_file.name)
+
+    return urls
+
+
+def delete_voice_asset(key: str, *, tenant=None, shared: bool = False) -> bool:
+    """Delete one cached voice asset and its file for the current tenant or shared scope."""
+    normalized_key = normalize_voice_key(key)
+    if not normalized_key:
+        return False
+
+    resolved_tenant = None if shared else resolve_voice_tenant(tenant)
+
+    with transaction.atomic():
+        asset = (
+            VoiceAsset.all_objects.select_for_update()
+            .filter(**_voice_scope_filters(tenant=resolved_tenant, shared=shared), key=normalized_key)
+            .first()
+        )
+        if asset is None:
+            return False
+
+        file_name = asset.audio_file.name
+        asset.delete()
+
+        if file_name and not VoiceAsset.all_objects.filter(audio_file=file_name).exists():
+            absolute_path = _safe_absolute_path_for_relative(file_name)
+            if absolute_path is not None and absolute_path.exists():
+                try:
+                    absolute_path.unlink()
+                except OSError:
+                    logger.warning("Unable to delete voice asset file: %s", absolute_path)
+
+    return True
 
 
 def get_or_create_voice(
@@ -167,7 +268,11 @@ def get_or_create_voice(
     voice_id: str | None = None,
     model_id: str | None = None,
     voice_settings: dict | None = None,
+    api_key: str | None = None,
+    tenant=None,
+    shared: bool = False,
 ) -> str:
+    resolved_tenant = None if shared else resolve_voice_tenant(tenant)
     normalized_key = normalize_voice_key(key)
     normalized_text = normalize_voice_text(text)
     normalized_hash_salt = normalize_voice_hash_salt(hash_salt)
@@ -176,13 +281,21 @@ def get_or_create_voice(
     if not normalized_text:
         raise ValueError("text is required.")
 
+    if not api_key and resolved_tenant is not None:
+        api_key = resolved_tenant.get_elevenlabs_api_key()
+
+    scope_filters = _voice_scope_filters(tenant=resolved_tenant, shared=shared)
     text_hash = build_voice_text_hash(normalized_text, hash_salt=normalized_hash_salt)
-    relative_path = _voice_relative_path(text_hash)
-    absolute_path = _voice_absolute_path(text_hash)
+    relative_path = get_voice_relative_path(text_hash, tenant=resolved_tenant, shared=shared)
+    absolute_path = _media_root() / relative_path
 
     with transaction.atomic():
-        # 1) Reuse existing DB record by hash when present.
-        by_hash = VoiceAsset.objects.select_for_update().filter(hash=text_hash).first()
+        # 1) Reuse existing DB record by hash when present (same scope only).
+        by_hash = (
+            VoiceAsset.all_objects.select_for_update()
+            .filter(**scope_filters, hash=text_hash)
+            .first()
+        )
         if by_hash is not None:
             current_path = _safe_absolute_path_for_relative(by_hash.audio_file.name)
             if current_path and current_path.exists():
@@ -203,6 +316,7 @@ def get_or_create_voice(
                     voice_id=voice_id,
                     model_id=model_id,
                     voice_settings=voice_settings,
+                    api_key=api_key,
                 )
                 _write_audio_file_atomic(absolute_path, audio_bytes)
             except OSError as exc:
@@ -212,7 +326,11 @@ def get_or_create_voice(
 
         # 2) Detect existing file on disk (previously generated) and backfill DB.
         if absolute_path.exists():
-            by_key = VoiceAsset.objects.select_for_update().filter(key=normalized_key).first()
+            by_key = (
+                VoiceAsset.all_objects.select_for_update()
+                .filter(**scope_filters, key=normalized_key)
+                .first()
+            )
             if by_key is not None:
                 by_key.text = normalized_text
                 by_key.hash = text_hash
@@ -221,7 +339,9 @@ def get_or_create_voice(
                 return _voice_public_url(by_key.audio_file.name)
 
             try:
-                created = VoiceAsset.objects.create(
+                created = VoiceAsset.all_objects.create(
+                    tenant=resolved_tenant,
+                    is_shared=shared,
                     key=normalized_key,
                     text=normalized_text,
                     hash=text_hash,
@@ -229,13 +349,19 @@ def get_or_create_voice(
                 )
                 return _voice_public_url(created.audio_file.name)
             except IntegrityError:
-                recovered = _recover_asset_for_race(key=normalized_key, text_hash=text_hash)
+                recovered = _recover_asset_for_race(
+                    tenant=resolved_tenant, shared=shared, key=normalized_key, text_hash=text_hash
+                )
                 if recovered is None:
                     raise
                 return _voice_public_url(recovered.audio_file.name or relative_path)
 
         # 3) Reserve DB slot first (concurrency protection), then generate once.
-        target_asset = VoiceAsset.objects.select_for_update().filter(key=normalized_key).first()
+        target_asset = (
+            VoiceAsset.all_objects.select_for_update()
+            .filter(**scope_filters, key=normalized_key)
+            .first()
+        )
         if target_asset is not None:
             target_asset.text = normalized_text
             target_asset.hash = text_hash
@@ -243,20 +369,26 @@ def get_or_create_voice(
             try:
                 target_asset.save(update_fields=["text", "hash", "audio_file"])
             except IntegrityError:
-                recovered = _recover_asset_for_race(key=normalized_key, text_hash=text_hash)
+                recovered = _recover_asset_for_race(
+                    tenant=resolved_tenant, shared=shared, key=normalized_key, text_hash=text_hash
+                )
                 if recovered is None:
                     raise
                 return _voice_public_url(recovered.audio_file.name or relative_path)
         else:
             try:
-                target_asset = VoiceAsset.objects.create(
+                target_asset = VoiceAsset.all_objects.create(
+                    tenant=resolved_tenant,
+                    is_shared=shared,
                     key=normalized_key,
                     text=normalized_text,
                     hash=text_hash,
                     audio_file=relative_path,
                 )
             except IntegrityError:
-                recovered = _recover_asset_for_race(key=normalized_key, text_hash=text_hash)
+                recovered = _recover_asset_for_race(
+                    tenant=resolved_tenant, shared=shared, key=normalized_key, text_hash=text_hash
+                )
                 if recovered is None:
                     raise
                 return _voice_public_url(recovered.audio_file.name or relative_path)
@@ -267,6 +399,7 @@ def get_or_create_voice(
                 voice_id=voice_id,
                 model_id=model_id,
                 voice_settings=voice_settings,
+                api_key=api_key,
             )
             _write_audio_file_atomic(absolute_path, audio_bytes)
         except OSError as exc:

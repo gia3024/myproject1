@@ -171,4 +171,14 @@
   .input-row {
     grid-template-columns: 1fr;
   }
+
+  .ticket-grid {
+    grid-template-columns: repeat(4, 1fr);
+  }
+}
+
+@media (max-width: 420px) {
+  .ticket-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
 }

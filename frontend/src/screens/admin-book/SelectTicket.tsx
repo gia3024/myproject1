@@ -3,8 +3,6 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getCurrentAdminGame, bookTicketAsAdmin, getTickets, getGameSummary } from '@/api/rest/admin'
 import { socketManager } from '@/api/websocket/socketManager'
 
-const tickets = Array.from({ length: 84 }, (_, i) => i + 1)
-
 type SelectTicketProps = {
   gameId?: string
 }
@@ -55,6 +53,7 @@ const SelectTicket = ({ gameId: preferredGameId }: SelectTicketProps) => {
   const [ticketNumberInput, setTicketNumberInput] = useState('')
   const [activeGameId, setActiveGameId] = useState<string | null>(null)
   const [gameStatus, setGameStatus] = useState<string | null>(null)
+  const [ticketNumbers, setTicketNumbers] = useState<number[]>([])
   const [loadingGame, setLoadingGame] = useState(false)
   const [booking, setBooking] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
@@ -70,16 +69,29 @@ const SelectTicket = ({ gameId: preferredGameId }: SelectTicketProps) => {
           if (!mounted) return
           setActiveGameId(preferredGameId)
           setGameStatus((summary?.game?.status ?? '').toString())
+          const total = Number(summary?.game?.total_tickets ?? 0)
+          if (total > 0) {
+            setTicketNumbers((prev) =>
+              prev.length > 0 ? prev : Array.from({ length: total }, (_, i) => i + 1),
+            )
+          }
         } else {
           const current = await getCurrentAdminGame()
           if (!mounted) return
           setActiveGameId(current?.id ?? null)
           setGameStatus((current?.status ?? '').toString())
+          const total = Number(current?.total_tickets ?? 0)
+          if (total > 0) {
+            setTicketNumbers((prev) =>
+              prev.length > 0 ? prev : Array.from({ length: total }, (_, i) => i + 1),
+            )
+          }
         }
       } catch {
         if (!mounted) return
         setActiveGameId(null)
         setGameStatus(null)
+        setTicketNumbers([])
       } finally {
         if (mounted) setLoadingGame(false)
       }
@@ -108,21 +120,34 @@ const SelectTicket = ({ gameId: preferredGameId }: SelectTicketProps) => {
     )
   }, [normalizedGameStatus])
 
-  // Track booked ticket numbers from backend snapshot
+  // Track booked/pending ticket numbers from backend snapshot
   const [bookedNumbers, setBookedNumbers] = useState<Set<number>>(new Set())
+  const [pendingNumbers, setPendingNumbers] = useState<Set<number>>(new Set())
 
   const fetchTicketsSnapshot = useCallback(async () => {
     if (!activeGameId) return
     try {
       const snapshot = await getTickets(activeGameId)
       const booked = new Set<number>()
+      const pending = new Set<number>()
+      const numbers: number[] = []
       snapshot.forEach((t) => {
-        // consider any non-AVAILABLE status as booked/reserved
-        if (String(t.status ?? '').toUpperCase() !== 'AVAILABLE') {
-          if (typeof t.ticket_number === 'number') booked.add(t.ticket_number)
+        if (typeof t.ticket_number === 'number') {
+          numbers.push(t.ticket_number)
+          const st = String(t.status ?? '').toUpperCase()
+          if (st === 'PENDING') {
+            booked.add(t.ticket_number)
+            pending.add(t.ticket_number)
+          } else if (st !== 'AVAILABLE') {
+            booked.add(t.ticket_number)
+          }
         }
       })
+      if (numbers.length > 0) {
+        setTicketNumbers(numbers.sort((a, b) => a - b))
+      }
       setBookedNumbers(booked)
+      setPendingNumbers(pending)
       // ensure selected doesn't include now-booked numbers
       setSelected((prev) => prev.filter((n) => !booked.has(n)))
     } catch {
@@ -164,8 +189,8 @@ const SelectTicket = ({ gameId: preferredGameId }: SelectTicketProps) => {
         return
       }
       const value = Number.parseInt(fragment, 10)
-      if (!Number.isInteger(value) || value < 1 || value > tickets.length) {
-        setError(`Ticket ${fragment} is outside available range (1-${tickets.length}).`)
+      if (!Number.isInteger(value) || value < 1 || (ticketNumbers.length > 0 && !ticketNumbers.includes(value))) {
+        setError(`Ticket ${fragment} is outside available range (1-${ticketNumbers.length || 0}).`)
         return
       }
       if (seenInput.has(value)) {
@@ -193,7 +218,7 @@ const SelectTicket = ({ gameId: preferredGameId }: SelectTicketProps) => {
 
     setSelected(merged)
     setTicketNumberInput('')
-  }, [bookingModeLabel, bookedNumbers, requiredSelectionCount, selected, ticketNumberInput])
+  }, [bookingModeLabel, bookedNumbers, requiredSelectionCount, selected, ticketNumberInput, ticketNumbers])
 
   const toggleSelect = useCallback((num: number) => {
     if (bookingDisabled) return
@@ -444,12 +469,23 @@ const SelectTicket = ({ gameId: preferredGameId }: SelectTicketProps) => {
       {message ? <div className="select-success">{message}</div> : null}
 
       <div className="ticket-grid">
-        {tickets.map((num) => {
+        {ticketNumbers.map((num) => {
+          const isPending = pendingNumbers.has(num)
           const isBooked = bookedNumbers.has(num)
           const isSelectable = !bookingDisabled && !isBooked
           const isSelected = isSelectable && selected.includes(num)
-          const statusLabel = isGameEnded ? 'Ended' : isBooked ? 'Booked' : 'Available'
-          const statusClass = isGameEnded ? 'ended' : isBooked ? 'booked' : 'available'
+          const statusLabel = isGameEnded
+            ? 'Ended'
+            : isPending
+              ? 'Pending'
+              : isBooked
+                ? 'Booked'
+                : 'Available'
+          const statusClass = isGameEnded
+            ? 'ended'
+            : isBooked
+              ? 'booked'
+              : 'available'
           return (
             <div
               key={num}

@@ -45,6 +45,8 @@ import {
 } from '@/api/rest/admin'
 import { useGameSocket } from '@/app/hooks/useGameSocket'
 import { useBingoCaller } from '@/app/hooks/useBingoCaller'
+import { speakVoicePackClipOrText } from '@/utils/speakText'
+import { unlockAudioFromUserGesture } from '@/utils/audioEngine'
 import { useGameStore } from '@/app/store/game.store'
 import {
   useVoiceModeStore,
@@ -396,6 +398,8 @@ const AdminDashboard = () => {
     if (typeof window === 'undefined') return true
     return window.localStorage.getItem('housie_admin_sound_enabled') !== '0'
   })
+  const [checkingSound, setCheckingSound] = useState(false)
+  const [soundCheckMessage, setSoundCheckMessage] = useState<string | null>(null)
   const [theme, setTheme] = useState(getActiveTheme())
   const [posterBackgroundKey, setPosterBackgroundKey] = useState<PosterBackgroundKey>(() =>
     resolveWallpaperTheme(getActiveTheme()),
@@ -489,11 +493,6 @@ const AdminDashboard = () => {
   const winnerSectionRef = useRef<HTMLElement | null>(null)
   const businessSectionRef = useRef<HTMLElement | null>(null)
   const gamesRef = useRef<AdminGameListItem[]>([])
-  const activeGameIdRef = useRef<string>('')
-  const gameStatusRef = useRef<string>('CREATED')
-  const winnerPauseQueueRef = useRef<Promise<void>>(Promise.resolve())
-  const winnerPauseProcessedRef = useRef<Set<string>>(new Set())
-  const winnerPauseInitializedRef = useRef(false)
 
   const {
     gameId: storeGameId,
@@ -613,28 +612,6 @@ const AdminDashboard = () => {
   useEffect(() => {
     gamesRef.current = games
   }, [games])
-
-  useEffect(() => {
-    activeGameIdRef.current = gameId
-  }, [gameId])
-
-  useEffect(() => {
-    const statusFromSummary = summary?.game.status
-    if (typeof statusFromSummary === 'string' && statusFromSummary.length > 0) {
-      gameStatusRef.current = statusFromSummary
-      return
-    }
-    if (liveStatus === 'RUNNING' || liveStatus === 'FINISHED') {
-      gameStatusRef.current = liveStatus
-      return
-    }
-    gameStatusRef.current = 'CREATED'
-  }, [liveStatus, summary?.game.status])
-
-  useEffect(() => {
-    winnerPauseProcessedRef.current.clear()
-    winnerPauseInitializedRef.current = false
-  }, [gameId])
 
   useEffect(() => {
     let mounted = true
@@ -1178,81 +1155,6 @@ const AdminDashboard = () => {
     })
   }, [winners, liveWinners])
 
-  useEffect(() => {
-    if (!gameId) return
-
-    if (!winnerPauseInitializedRef.current) {
-      mergedWinners.forEach((winner) => {
-        const winnerKey = winner.id
-          ? `id:${winner.id}`
-          : `fallback:${winner.prize_type}:${winner.ticket_number}:${winner.player_name ?? ''}`
-        winnerPauseProcessedRef.current.add(winnerKey)
-      })
-      winnerPauseInitializedRef.current = true
-      return
-    }
-
-    const pendingWinnerKeys: string[] = []
-    const pendingWinners: Array<Partial<WinnerResponse>> = []
-    mergedWinners.forEach((winner) => {
-      const winnerKey = winner.id
-        ? `id:${winner.id}`
-        : `fallback:${winner.prize_type}:${winner.ticket_number}:${winner.player_name ?? ''}`
-      if (winnerPauseProcessedRef.current.has(winnerKey)) return
-      winnerPauseProcessedRef.current.add(winnerKey)
-      pendingWinnerKeys.push(winnerKey)
-      pendingWinners.push(winner)
-    })
-
-    if (pendingWinnerKeys.length === 0) return
-
-    // Announce and store each pending winner via admin API (includes optional API key).
-    // Fire-and-forget: failures should not block local UI flow.
-    pendingWinners.forEach((winner) => {
-      try {
-        const prize = winner.prize_type
-          ? PRIZE_LABEL_MAP[winner.prize_type] ?? winner.prize_type
-          : 'Prize'
-        const message = `Congratulations players. ${prize} prize has been won.`
-        void announceGame(gameId, message).catch(() => undefined)
-      } catch {
-        // ignore
-      }
-    })
-
-    pendingWinnerKeys.forEach(() => {
-      const queuedGameId = gameId
-      winnerPauseQueueRef.current = winnerPauseQueueRef.current
-        .catch(() => undefined)
-        .then(async () => {
-          if (!queuedGameId) return
-          if (activeGameIdRef.current !== queuedGameId) return
-          if (gameStatusRef.current !== 'RUNNING') return
-
-          try {
-            await pauseGame(queuedGameId)
-            gameStatusRef.current = 'PAUSED'
-          } catch {
-            return
-          }
-
-          await new Promise<void>((resolve) => {
-            window.setTimeout(resolve, 3000)
-          })
-
-          if (activeGameIdRef.current !== queuedGameId) return
-          if (gameStatusRef.current !== 'PAUSED') return
-
-          try {
-            await resumeGame(queuedGameId)
-            gameStatusRef.current = 'RUNNING'
-          } catch {
-            return
-          }
-        })
-    })
-  }, [gameId, mergedWinners])
-
   const calledNumbers = liveCalledNumbers
   const totalTicketsValue =
     business && business.total_tickets > 0
@@ -1273,6 +1175,8 @@ const AdminDashboard = () => {
 
   const running = effectiveStatus === 'RUNNING'
   const finished = effectiveStatus === 'FINISHED'
+  const soundCheckDisabled =
+    running || summary?.game.status === 'RUNNING' || summary?.game.status === 'PAUSED'
   const bookingActionsDisabled = running || finished
   const allNumbersCalled = calledNumbers.length >= 90 || summary?.game.status === 'FINISHED'
   const configuredPrizeCount = prizes.length
@@ -2568,7 +2472,7 @@ const AdminDashboard = () => {
               Recreate Game
             </button>
           )}
-          {summary?.game.status === 'FINISHED' && !isSetupMode && (
+          {!isSetupMode && (!gameId || summary?.game.status !== 'RUNNING') && (
             <button className="secondary-btn" onClick={handleSetNewGame}>
               Set New Game
             </button>
@@ -3185,11 +3089,85 @@ const AdminDashboard = () => {
                   Enable Sound
                 </button>
               )}
+              <button
+                type="button"
+                className="secondary-btn voice-unlock-btn"
+                disabled={soundCheckDisabled || checkingSound}
+                title={
+                  soundCheckDisabled
+                    ? 'Sound check is only available before the game starts.'
+                    : 'Test speaker and voice playback before starting the game.'
+                }
+                onClick={() => {
+                  if (soundCheckDisabled || checkingSound) return
+                  setCheckingSound(true)
+                  setSoundCheckMessage(null)
+                  void (async () => {
+                    try {
+                      if (!soundEnabled) {
+                        setSoundEnabled(true)
+                      }
+                      const unlocked = await unlockAudioFromUserGesture()
+                      if (!unlocked) {
+                        setSoundCheckMessage('Sound is blocked by your browser. Please allow audio and try again.')
+                        return
+                      }
+                      const voicePlayed = await speakVoicePackClipOrText(
+                        voiceMode,
+                        'game_start',
+                        'Sound check. Audio system is working.',
+                        'normal',
+                        { rate: voiceSpeed },
+                      )
+                      if (voicePlayed) {
+                        setSoundCheckMessage('Sound check passed — voice & audio are working.')
+                        return
+                      }
+                      const AudioCtx =
+                        window.AudioContext ||
+                        (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+                      if (AudioCtx) {
+                        const ctx = new AudioCtx()
+                        if (ctx.state === 'suspended') {
+                          await ctx.resume()
+                        }
+                        const now = ctx.currentTime
+                        ;[523.25, 659.25, 783.99].forEach((freq, idx) => {
+                          const osc = ctx.createOscillator()
+                          const gain = ctx.createGain()
+                          osc.type = 'sine'
+                          osc.frequency.setValueAtTime(freq, now + idx * 0.12)
+                          gain.gain.setValueAtTime(0.0001, now + idx * 0.12)
+                          gain.gain.exponentialRampToValueAtTime(0.18, now + idx * 0.12 + 0.02)
+                          gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.12 + 0.11)
+                          osc.connect(gain)
+                          gain.connect(ctx.destination)
+                          osc.start(now + idx * 0.12)
+                          osc.stop(now + idx * 0.12 + 0.12)
+                        })
+                        setSoundCheckMessage('Sound check chime played — audio output is working.')
+                      } else {
+                        setSoundCheckMessage('Audio output is not supported in this browser.')
+                      }
+                    } finally {
+                      setCheckingSound(false)
+                    }
+                  })()
+                }}
+              >
+                {checkingSound ? 'Checking...' : 'Check Sound'}
+              </button>
             </div>
           </div>
-          {(audioBlockedMessage || bingoAnnouncement) && (
-            <div className="bingo-call-banner">{audioBlockedMessage || bingoAnnouncement}</div>
-          )}
+          <div
+            className={`bingo-call-banner${
+              audioBlockedMessage || bingoAnnouncement || soundCheckMessage ? '' : ' bingo-call-banner--idle'
+            }`}
+          >
+            <span className="bingo-call-banner__text">
+              {audioBlockedMessage || bingoAnnouncement || soundCheckMessage || 'Ready for number calling'}
+            </span>
+          </div>
           <div className="control-grid">
             <div>Calling status</div>
             <div>{running ? 'ON' : 'OFF'}</div>

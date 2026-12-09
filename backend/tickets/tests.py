@@ -196,3 +196,17 @@ class TicketBookingFlowTests(APITestCase):
         response = self.client.post("/api/tickets/request-booking/", payload, format="json")
         self.assertEqual(response.status_code, 200)
         self.assertIn("https://api.whatsapp.com/send?phone=918837377528", response.data["whatsapp_redirect_url"])
+
+    def test_admin_reject_pending_booking_releases_ticket(self):
+        ticket = Ticket.objects.get(game=self.game, ticket_number=17)
+        ticket.status = Ticket.Status.PENDING
+        ticket.requested_by_name = "Pending Player"
+        ticket.requested_by_whatsapp = "9876543210"
+        ticket.save(update_fields=["status", "requested_by_name", "requested_by_whatsapp"])
+
+        response = self.client.post(f"/api/admin/tickets/{ticket.id}/reject/", {}, format="json")
+        self.assertEqual(response.status_code, 200)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.status, Ticket.Status.AVAILABLE)
+        self.assertIsNone(ticket.requested_by_name)
+        self.assertIsNone(ticket.requested_by_whatsapp)

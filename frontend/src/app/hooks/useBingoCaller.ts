@@ -9,7 +9,12 @@ import {
   unlockAudioFromUserGesture,
 } from '@/utils/audioEngine'
 import { getBingoCallText } from '@/utils/bingoCalls'
-import { isWinnerSoundFlowActive, queueSpeakText, stopSpeaking, type VoiceType } from '@/utils/speakText'
+import {
+  isWinnerSoundFlowActive,
+  queueSpeakVoicePackClipOrText,
+  stopSpeaking,
+  type VoiceType,
+} from '@/utils/speakText'
 import { resolveSpeechConfig } from '@/voices/voiceRegistry'
 
 type BingoCallerState = {
@@ -93,10 +98,18 @@ export const useBingoCaller = ({ soundEnabled = true }: UseBingoCallerOptions = 
       const { speechText, rate, pitch } = resolveSpeechConfig(mode, calledNumber, text)
       const rateMultiplier =
         Number.isFinite(voiceSpeed) && voiceSpeed > 0 ? voiceSpeed : 1
-      const played = await queueSpeakText(speechText || text, resolveVoiceTypeForMode(mode), {
-        rate: rate * rateMultiplier,
-        pitch,
-      })
+      // Interrupt any stale previous number call so speech stays synchronized with the interval.
+      stopSpeaking()
+      const played = await queueSpeakVoicePackClipOrText(
+        mode,
+        `number_${calledNumber}`,
+        speechText || text,
+        resolveVoiceTypeForMode(mode),
+        {
+          rate: rate * rateMultiplier,
+          pitch,
+        },
+      )
       if (!played) {
         setIsAudioReady(false)
         setAudioBlockedMessage(AUDIO_BLOCKED_TEXT)

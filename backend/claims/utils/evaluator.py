@@ -9,13 +9,18 @@ from games.services.winner_pause import set_winner_announcement_hold
 
 from claims.models import Claim, Winner
 from claims.serializers import WinnerSerializer
+from common.tenancy import game_channel_group
 from . import validators
 
 
 _OWNER_PLACEHOLDERS = {"", "-", "--", "na", "n/a", "none", "null", "unsold"}
-_SHEET_BONUS_PRIORITY = {
+_HOUSE_PRIZE_TYPES = ("FIRST_HOUSE", "SECOND_HOUSE", "THIRD_HOUSE")
+_PRIZE_EVAL_PRIORITY = {
     "HALF_SHEET": 0,
     "FULL_SHEET": 1,
+    "FIRST_HOUSE": 3,
+    "SECOND_HOUSE": 4,
+    "THIRD_HOUSE": 5,
 }
 
 
@@ -106,7 +111,22 @@ def _sheet_bonus_ticket_is_eligible(prize_key, game, called_numbers, ticket):
 
 def _claim_order_key(prize):
     prize_key = _normalize_prize_type(prize.prize_type)
-    return (_SHEET_BONUS_PRIORITY.get(prize_key, 2), prize.id)
+    return (_PRIZE_EVAL_PRIORITY.get(prize_key, 2), prize.id)
+
+
+def _has_pending_prior_house_prize(prize_key, prizes, claimed_prize_keys):
+    prior_map = {
+        "SECOND_HOUSE": ("FIRST_HOUSE",),
+        "THIRD_HOUSE": ("FIRST_HOUSE", "SECOND_HOUSE"),
+    }
+    required_prior = prior_map.get(prize_key, ())
+    for prior_key in required_prior:
+        if prior_key in claimed_prize_keys:
+            continue
+        for prize in prizes:
+            if not prize.is_claimed and _normalize_prize_type(prize.prize_type) == prior_key:
+                return True
+    return False
 
 
 def _has_pending_half_sheet_bonus(prizes, claimed_prize_keys):
@@ -152,7 +172,7 @@ def _validate_quick_n(ticket_data, called_numbers, n):
     return False
 
 
-def check_prize_condition(prize_type, game):
+def check_prize_condition(prize_type, game, *, excluded_house_ticket_ids=None):
     """
     Check if any ticket satisfies the prize condition.
     Returns the winning ticket if found, otherwise None.
@@ -160,9 +180,10 @@ def check_prize_condition(prize_type, game):
     prize_key = _normalize_prize_type(prize_type)
 
     called_numbers = set(game.called_numbers.values_list("number", flat=True))
-    tickets = list(
-        Ticket.objects.filter(game_id=game.id, status=Ticket.Status.CONFIRMED).order_by("ticket_number")
-    )
+    tickets_qs = Ticket.objects.filter(game_id=game.id, status=Ticket.Status.CONFIRMED)
+    if prize_key in _HOUSE_PRIZE_TYPES and excluded_house_ticket_ids:
+        tickets_qs = tickets_qs.exclude(id__in=excluded_house_ticket_ids)
+    tickets = list(tickets_qs.order_by("ticket_number"))
 
     if prize_key in ("HALF_SHEET", "FULL_SHEET"):
         return _sheet_bonus_winning_ticket(prize_key, game, called_numbers)
@@ -211,6 +232,12 @@ def evaluate_claims_for_game(game):
             _normalize_prize_type(prize_type)
             for prize_type in Winner.objects.filter(game=game).values_list("prize__prize_type", flat=True)
         }
+        house_winning_ticket_ids = set(
+            Winner.objects.filter(
+                game=game,
+                prize__prize_type__in=_HOUSE_PRIZE_TYPES,
+            ).values_list("ticket_id", flat=True)
+        )
 
         for prize in unclaimed_prizes:
             prize_key = _normalize_prize_type(prize.prize_type)
@@ -220,7 +247,14 @@ def evaluate_claims_for_game(game):
             if prize_key == "FULL_SHEET" and _has_pending_half_sheet_bonus(prizes, claimed_prize_keys):
                 continue
 
-            winning_ticket = check_prize_condition(prize.prize_type, game)
+            if _has_pending_prior_house_prize(prize_key, prizes, claimed_prize_keys):
+                continue
+
+            winning_ticket = check_prize_condition(
+                prize.prize_type,
+                game,
+                excluded_house_ticket_ids=house_winning_ticket_ids,
+            )
             if winning_ticket is None:
                 continue
 
@@ -253,16 +287,18 @@ def evaluate_claims_for_game(game):
             claim = Claim.objects.create(game=game, prize=prize, ticket=winning_ticket)
             print("Claim ID:", claim.id)
             claimed_prize_keys.add(prize_key)
+            if prize_key in _HOUSE_PRIZE_TYPES:
+                house_winning_ticket_ids.add(winning_ticket.id)
 
             winner_payload = WinnerSerializer(winner).data
             set_winner_announcement_hold(game_id=game.id)
 
             try:
                 channel_layer = get_channel_layer()
-                group_name = f"game_{game.id}"
+                group_name = game_channel_group(game.id, tenant_id=game.tenant_id)
                 print("Broadcast group:", group_name)
                 async_to_sync(channel_layer.group_send)(
-                    f"game_{str(game.id)}",
+                    game_channel_group(game.id, tenant_id=game.tenant_id),
                     {
                         "type": "winner_announced",
                         "winner": winner_payload,
@@ -292,6 +328,7 @@ def evaluate_claims_for_game(game):
                     game_id=game.id,
                     prize_name=getattr(winner.prize, "name", ""),
                     prize_type=winner.prize.prize_type,
+                    tenant_id=game.tenant_id,
                 )
                 print("Winner broadcast SUCCESS")
             except Exception as e:

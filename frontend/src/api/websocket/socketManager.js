@@ -1,4 +1,5 @@
 import { WS_BASE_URL } from '../../config.js'
+import { getTenantKey } from '../../utils/tenant'
 
 const MAX_RECONNECT_ATTEMPTS = 10
 const BASE_RECONNECT_DELAY_MS = 1000
@@ -8,6 +9,7 @@ class SocketManager {
   constructor() {
     this.socket = null
     this.gameId = null
+    this.channelMode = null
     this.shouldReconnect = false
     this.reconnectAttempts = 0
     this.reconnectTimer = null
@@ -18,8 +20,34 @@ class SocketManager {
 
   buildUrl(gameId) {
     const baseUrl = String(WS_BASE_URL || '').replace(/\/+$/, '')
+    const tenantKey = getTenantKey()
+    const tenantQuery = tenantKey ? `?tenant=${encodeURIComponent(tenantKey)}` : ''
+    if (!gameId) {
+      return `${baseUrl}/ws/lobby/${tenantQuery}`
+    }
     const safeGameId = String(gameId).replace(/^\/+|\/+$/g, '')
-    return `${baseUrl}/ws/games/${safeGameId}/`
+    return `${baseUrl}/ws/games/${safeGameId}/${tenantQuery}`
+  }
+
+  connectLobby() {
+    if (
+      this.socket &&
+      this.channelMode === 'lobby' &&
+      (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)
+    ) {
+      return this.socket
+    }
+
+    this.clearReconnectTimer()
+    this.closeSocket()
+
+    this.gameId = null
+    this.channelMode = 'lobby'
+    this.shouldReconnect = true
+    this.socket = new WebSocket(this.buildUrl(null))
+    this.attachSocketEvents()
+
+    return this.socket
   }
 
   connect(gameId) {
@@ -29,6 +57,7 @@ class SocketManager {
 
     if (
       this.socket &&
+      this.channelMode === 'game' &&
       this.gameId === gameId &&
       (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)
     ) {
@@ -39,6 +68,7 @@ class SocketManager {
     this.closeSocket()
 
     this.gameId = gameId
+    this.channelMode = 'game'
     this.shouldReconnect = true
     this.socket = new WebSocket(this.buildUrl(gameId))
     this.attachSocketEvents()
@@ -51,11 +81,16 @@ class SocketManager {
     this.clearReconnectTimer()
     this.closeSocket()
     this.gameId = null
+    this.channelMode = null
     this.reconnectAttempts = 0
     this.wasReconnectAttempt = false
   }
 
   reconnect() {
+    if (this.channelMode === 'lobby') {
+      this.connectLobby()
+      return
+    }
     if (!this.gameId) return
     this.connect(this.gameId)
   }
@@ -155,7 +190,7 @@ class SocketManager {
   }
 
   scheduleReconnect() {
-    if (!this.gameId) return
+    if (!this.gameId && this.channelMode !== 'lobby') return
     if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
       this.emitLifecycle('reconnect_failed')
       return

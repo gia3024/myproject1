@@ -19,6 +19,7 @@ from games.services.voice_events import (
 from games.services.winner_pause import get_winner_announcement_hold_remaining
 from games.utils.calling import call_next_number
 from games.utils.leaderboard import build_live_leaderboard
+from common.tenancy import channel_group_name
 
 
 def _refresh_lock_ttl(redis_client, lock_key, lock_value, ttl_seconds):
@@ -30,7 +31,26 @@ def _refresh_lock_ttl(redis_client, lock_key, lock_value, ttl_seconds):
 
 
 @shared_task
-def auto_call_numbers(game_id):
+def auto_call_numbers(game_id, tenant_id=None):
+    """Celery entry point.  Tenant context must be restored before any query."""
+    from common.models import Tenant
+    from common.tenancy import tenant_context
+
+    tenant = None
+    if tenant_id is not None:
+        tenant = Tenant.objects.filter(id=tenant_id, is_active=True).first()
+    if tenant is None:
+        tenant = Game.all_objects.filter(id=game_id).values_list("tenant_id", flat=True).first()
+        if tenant is not None:
+            tenant = Tenant.objects.filter(id=tenant, is_active=True).first()
+    if tenant is None:
+        return
+
+    with tenant_context(tenant):
+        return _auto_call_numbers(game_id, tenant.pk)
+
+
+def _auto_call_numbers(game_id, tenant_id):
     lock_value = str(uuid.uuid4())
     lock_key = f"game_auto_call:{game_id}"
     redis_url = str(getattr(settings, "REDIS_URL", "redis://127.0.0.1:6379/0")).strip()
@@ -70,7 +90,7 @@ def auto_call_numbers(game_id):
 
         if transitioned_to_finished:
             async_to_sync(channel_layer.group_send)(
-                f"game_{str(game_id)}",
+                channel_group_name(f"game_{game_id}", tenant_id=tenant_id),
                 {
                     "type": "game_finished",
                     "status": "ENDED",
@@ -81,6 +101,7 @@ def auto_call_numbers(game_id):
                 event="game_end",
                 voice_key=GAME_END_VOICE_KEY,
                 voice_text=GAME_END_VOICE_TEXT,
+                tenant_id=tenant_id,
             )
             return True
 
@@ -148,7 +169,7 @@ def auto_call_numbers(game_id):
             print(f"[auto_call_numbers] game={game_id} number={number}")
 
             async_to_sync(channel_layer.group_send)(
-                f"game_{str(game.id)}",
+                channel_group_name(f"game_{game.id}", tenant_id=tenant_id),
                 {
                     "type": "number_called",
                     "number": number,
@@ -158,7 +179,7 @@ def auto_call_numbers(game_id):
 
             leaderboard_data = build_live_leaderboard(game, called_numbers)
             async_to_sync(channel_layer.group_send)(
-                f"game_{str(game.id)}",
+                channel_group_name(f"game_{game.id}", tenant_id=tenant_id),
                 {
                     "type": "leaderboard_update",
                     "data": leaderboard_data,

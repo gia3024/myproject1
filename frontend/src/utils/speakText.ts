@@ -1,5 +1,8 @@
 export {
   speakText,
+  speakVoiceClip,
+  speakVoicePackClip,
+  speakVoicePackClipOrText,
   stopSpeaking,
   playMusic,
   stopMusic,
@@ -7,6 +10,9 @@ export {
   playWinnerCue,
   playWinnerSoundFlow,
   queueSpeakText,
+  queueSpeakVoiceClip,
+  queueSpeakVoicePackClip,
+  queueSpeakVoicePackClipOrText,
   isWinnerSoundFlowActive,
   type VoiceType,
 } from '@/utils/soundManager'

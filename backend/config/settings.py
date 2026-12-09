@@ -76,6 +76,26 @@ if DJANGO_ENV == "production":
 else:
     ALLOWED_HOSTS = _split_csv(os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1"))
 
+# ---------------------------------------------------------------------------
+# Multi-tenancy
+# ---------------------------------------------------------------------------
+# A tenant is resolved from an explicit header first, then from the request
+# Host against TenantDomain.  Client domains can be added at runtime, so Django
+# host validation is relaxed and TenantMiddleware performs the real check.
+TENANT_HEADER = os.environ.get("TENANT_HEADER", "X-Tenant-Key")
+TENANT_FALLBACK_SLUG = os.environ.get("TENANT_FALLBACK_SLUG", "default")
+TENANT_ALLOW_SINGLE_FALLBACK = _env_bool("TENANT_ALLOW_SINGLE_FALLBACK", True)
+TENANT_INTERNAL_HOSTS = _split_csv(
+    os.environ.get("TENANT_INTERNAL_HOSTS", "backend,web,localhost,127.0.0.1,testserver")
+)
+TENANT_FALLBACK_HOSTS = _split_csv(os.environ.get("TENANT_FALLBACK_HOSTS", ""))
+TENANT_REQUIRE_RESOLUTION = _env_bool(
+    "TENANT_REQUIRE_RESOLUTION", DJANGO_ENV == "production"
+)
+TENANT_DYNAMIC_HOSTS = _env_bool("TENANT_DYNAMIC_HOSTS", DJANGO_ENV == "production")
+if TENANT_DYNAMIC_HOSTS and "*" not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append("*")
+
 
 # Application definition
 
@@ -115,6 +135,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'common.tenancy.TenantMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -253,6 +274,12 @@ else:
         os.environ.get("DJANGO_CORS_ALLOWED_ORIGINS", ",".join(default_frontend_origins))
     ) or default_frontend_origins
 CORS_ALLOW_CREDENTIALS = True
+try:
+    from corsheaders.defaults import default_headers as _cors_default_headers
+
+    CORS_ALLOW_HEADERS = (*_cors_default_headers, "x-tenant-key")
+except Exception:
+    CORS_ALLOW_HEADERS = ("x-tenant-key",)
 CSRF_TRUSTED_ORIGINS = _split_csv(
     os.environ.get("DJANGO_CSRF_TRUSTED_ORIGINS", ",".join(CORS_ALLOWED_ORIGINS))
 ) or CORS_ALLOWED_ORIGINS
@@ -296,7 +323,7 @@ USE_X_FORWARDED_HOST = _env_bool("DJANGO_USE_X_FORWARDED_HOST", not DEBUG)
 # Allow controlled HTTP-only bootstrap on VPS when HTTPS is not ready yet.
 # Keep these enabled by default in production.
 SECURE_SSL_REDIRECT = ENFORCE_HTTPS
-if ENFORCE_HTTPS:
+if ENFORCE_HTTPS or USE_X_FORWARDED_HOST or not DEBUG:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 # HSTS is meaningful only when HTTPS is enforced.

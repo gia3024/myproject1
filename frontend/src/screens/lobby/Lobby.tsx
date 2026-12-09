@@ -5,7 +5,12 @@ import TambolaTicketGrid from '@/components/common/TambolaTicketGrid'
 import AnnouncementBanner from '@/components/common/AnnouncementBanner'
 import GameMetaTopSheet from '@/components/common/GameMetaTopSheet'
 import LobbyAnnouncementModal from '@/components/common/LobbyAnnouncementModal'
-import { fetchCurrentPublicGame, fetchPublicSupportSettings } from '@/api/rest/games'
+import {
+  fetchCurrentPublicGame,
+  fetchPublicAgents,
+  fetchPublicSupportSettings,
+  type PublicAgent,
+} from '@/api/rest/games'
 import {
   fetchGameBusinessSummary,
   fetchGameState,
@@ -16,12 +21,14 @@ import { socketManager } from '@/api/websocket/socketManager'
 import { useGameSocket } from '@/app/hooks/useGameSocket'
 import { useLobbyAnnouncementGate } from '@/app/hooks/useLobbyAnnouncementGate'
 import { useGameStore } from '@/app/store/game.store'
+import { useVoiceModeStore } from '@/app/store/voiceMode.store'
 import type { PublicGame } from '@/types/backend/game'
 import { normalizeTicketStatus, type PlayerTicket } from '@/types/backend/ticket'
 import { initGlobalAudioUnlock, unlockAudioFromUserGesture } from '@/utils/audioEngine'
 import { setAdminTheme } from '@/utils/theme'
 import { formatDateInIST, formatTimeInIST } from '@/utils/dateTime'
 import { playMusic, queueSpeakText, stopMusic } from '@/utils/speakText'
+import { preloadVoicePack } from '@/utils/voicePackManager'
 import playerLobbyBanner from '@/assets/player-lobby-banner.svg'
 import './Lobby.css'
 
@@ -118,10 +125,17 @@ const readErrorDetail = (error: unknown, fallback: string): string => {
   return fallback
 }
 
+const PLAYER_PHONE_STORAGE_KEY = 'housie_player_phone'
+
 const Lobby = () => {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
-  const playerPhone = searchParams.get('playerPhone') ?? undefined
+  const urlPlayerPhone = searchParams.get('playerPhone') ?? ''
+  const [storedPlayerPhone, setStoredPlayerPhone] = useState<string>(() => {
+    if (typeof window === 'undefined') return ''
+    return String(window.localStorage.getItem(PLAYER_PHONE_STORAGE_KEY) || '').trim()
+  })
+  const playerPhone = (urlPlayerPhone.trim() || storedPlayerPhone) || undefined
 
   const [selectedGame, setSelectedGame] = useState<PublicGame | null>(null)
   const [tickets, setTickets] = useState<PlayerTicket[]>([])
@@ -130,6 +144,10 @@ const Lobby = () => {
   const [error, setError] = useState<string | null>(null)
   const [supportNotice, setSupportNotice] = useState('')
   const [bookingNotice, setBookingNotice] = useState('')
+  const [pendingWhatsappUrl, setPendingWhatsappUrl] = useState('')
+  const [showAgentListModal, setShowAgentListModal] = useState(false)
+  const [publicAgents, setPublicAgents] = useState<PublicAgent[]>([])
+  const [loadingAgents, setLoadingAgents] = useState(false)
   const [gameUpdatedBanner, setGameUpdatedBanner] = useState('')
   const [fallbackSupport, setFallbackSupport] = useState<SupportContact | null>(null)
   const [now, setNow] = useState(Date.now())
@@ -144,6 +162,7 @@ const Lobby = () => {
     if (typeof window === 'undefined') return true
     return window.localStorage.getItem('housie_player_sound_enabled') !== '0'
   })
+  const voiceMode = useVoiceModeStore((state) => state.mode)
 
   const currentGameIdRef = useRef<string>('')
   const ticketFetchRequestRef = useRef(0)
@@ -169,6 +188,10 @@ const Lobby = () => {
     if (typeof window === 'undefined') return
     window.localStorage.setItem('housie_player_sound_enabled', soundEnabled ? '1' : '0')
   }, [soundEnabled])
+
+  useEffect(() => {
+    void preloadVoicePack(voiceMode)
+  }, [voiceMode])
 
   useEffect(() => {
     if (!gameUpdatedBanner) return
@@ -212,7 +235,7 @@ const Lobby = () => {
     }
   }, [])
 
-  useGameSocket(selectedGame?.id || undefined)
+  useGameSocket(selectedGame?.id || undefined, { lobbyFallback: true })
 
   const hydrateLobbyGame = useCallback(async () => {
     try {
@@ -769,9 +792,14 @@ const Lobby = () => {
 
     setBookingPlayerName(playerNameValue)
     setBookingPlayerPhone(playerPhoneValue)
+    setStoredPlayerPhone(playerPhoneValue)
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(PLAYER_PHONE_STORAGE_KEY, playerPhoneValue)
+    }
     setBookingPaymentMode(paymentModeValue)
     setBookingInProgress(true)
     setBookingNotice('')
+    setPendingWhatsappUrl('')
 
     try {
       const bookingType =
@@ -789,17 +817,16 @@ const Lobby = () => {
         payment_mode: paymentModeValue,
       })
 
-      const redirectUrl = String(bookingResult.whatsapp_redirect_url ?? '').trim()
-      if (redirectUrl) {
-        window.location.href = redirectUrl
-        return
-      }
-
       await Promise.all([
         fetchTicketsForGame(selectedGame.id),
         fetchBusinessSummaryForGame(selectedGame.id),
       ])
       setSelectedTicketNumbers([])
+
+      const redirectUrl = String(bookingResult.whatsapp_redirect_url ?? '').trim()
+      if (redirectUrl) {
+        setPendingWhatsappUrl(redirectUrl)
+      }
 
       const requestedCount = bookingResult.requested_ticket_count ?? sortedTicketNumbers.length
       const privilegeLabel = bookingResult.eligible_privileges.full_sheet_bonus
@@ -807,7 +834,7 @@ const Lobby = () => {
         : bookingResult.eligible_privileges.half_sheet_bonus
           ? 'Half Sheet bonus eligible.'
           : 'Sheet bonus not enabled yet.'
-      setBookingNotice(`Booking request sent for ${requestedCount} tickets. ${privilegeLabel}`)
+      setBookingNotice(`Booking request sent for ${requestedCount} ticket(s). ${privilegeLabel}`)
     } catch (errorValue) {
       setBookingNotice(readErrorDetail(errorValue, 'Unable to request booking right now.'))
     } finally {
@@ -864,9 +891,14 @@ const Lobby = () => {
 
     setBookingPlayerName(playerNameValue)
     setBookingPlayerPhone(playerPhoneValue)
+    setStoredPlayerPhone(playerPhoneValue)
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(PLAYER_PHONE_STORAGE_KEY, playerPhoneValue)
+    }
     setBookingPaymentMode(paymentModeValue)
     setRequestingTicketNumber(ticket.ticket_number)
     setBookingNotice('')
+    setPendingWhatsappUrl('')
     try {
       const bookingResult = await requestBulkTicketBooking({
         game_id: selectedGame.id,
@@ -877,16 +909,16 @@ const Lobby = () => {
         payment_mode: paymentModeValue,
       })
 
-      const redirectUrl = String(bookingResult.whatsapp_redirect_url ?? '').trim()
-      if (redirectUrl) {
-        window.location.href = redirectUrl
-        return
-      }
-
       await Promise.all([
         fetchTicketsForGame(selectedGame.id),
         fetchBusinessSummaryForGame(selectedGame.id),
       ])
+
+      const redirectUrl = String(bookingResult.whatsapp_redirect_url ?? '').trim()
+      if (redirectUrl) {
+        setPendingWhatsappUrl(redirectUrl)
+      }
+
       const privilegeLabel = bookingResult.eligible_privileges.full_sheet_bonus
         ? 'Full Sheet bonus eligible.'
         : bookingResult.eligible_privileges.half_sheet_bonus
@@ -900,19 +932,21 @@ const Lobby = () => {
     }
   }
 
+  const handleOpenAgentList = async () => {
+    setShowAgentListModal(true)
+    setLoadingAgents(true)
+    try {
+      const list = await fetchPublicAgents()
+      setPublicAgents(Array.isArray(list) ? list : [])
+    } catch {
+      setPublicAgents([])
+    } finally {
+      setLoadingAgents(false)
+    }
+  }
+
   return (
-    <main
-      className="lobby-shell"
-      style={{
-        minHeight: '100vh',
-        background: '#e8c7c7',
-        padding: '10px 10px 24px',
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center',
-        justifyContent: 'flex-start',
-      }}
-      >
+    <main className="lobby-shell lobby-shell--flex">
       <LobbyAnnouncementModal
         open={lobbyAnnouncementGate.open}
         title={lobbyAnnouncementGate.announcement?.title || 'Announcement'}
@@ -955,86 +989,28 @@ const Lobby = () => {
           {gameUpdatedBanner}
         </div>
       )}
-      <section
-        className="lobby-panel"
-        style={{
-          width: '100%',
-          maxWidth: '1100px',
-          margin: 0,
-          background: 'transparent',
-          border: 'none',
-          backdropFilter: 'none',
-          padding: 0,
-          borderRadius: 0,
-        }}
-      >
+      <section className="lobby-panel lobby-panel--transparent">
         <div
-          style={{
-            position: 'relative',
-            width: '100%',
-            minHeight: 'clamp(130px, 18vw, 260px)',
-            borderRadius: '8px',
-            overflow: 'hidden',
-            backgroundImage: `url(${playerLobbyBanner})`,
-            backgroundSize: 'cover',
-            backgroundPosition: 'center',
-            marginBottom: '8px',
-          }}
+          className="lobby-hero-banner"
+          style={{ backgroundImage: `url(${playerLobbyBanner})` }}
         >
-          <div
-            style={{
-              position: 'absolute',
-              inset: 0,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: '0 clamp(14px, 4vw, 42px) 0 clamp(120px, 18vw, 300px)',
-            }}
-          >
-            <div
-              style={{
-                width: '100%',
-                textAlign: 'center',
-                color: '#ffffff',
-                fontWeight: 800,
-                fontSize: 'clamp(18px, 3.1vw, 48px)',
-                letterSpacing: '0.5px',
-                lineHeight: 1.1,
-                textShadow: '0 3px 12px rgba(0, 0, 0, 0.75)',
-                textTransform: 'uppercase',
-              }}
-            >
-              {gameDisplayName}
-            </div>
+          <div className="lobby-hero-banner__overlay">
+            <div className="lobby-hero-banner__title">{gameDisplayName}</div>
           </div>
         </div>
 
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-            gap: '8px',
-          }}
-        >
+        <div className="lobby-top-actions">
           <button
             type="button"
+            className="lobby-top-btn lobby-top-btn--whatsapp"
             onClick={handleContactSupport}
             disabled={!canContactSupport}
-            style={{
-              background: '#008b10',
-              border: '3px solid #6b6b6b',
-              borderRadius: '10px',
-              color: '#fff',
-              fontSize: 'clamp(18px, 2.2vw, 30px)',
-              fontWeight: 700,
-              padding: '12px 10px',
-              cursor: canContactSupport ? 'pointer' : 'not-allowed',
-            }}
           >
             Whatsapp
           </button>
           <button
             type="button"
+            className="lobby-top-btn lobby-top-btn--sound"
             onClick={() =>
               setSoundEnabled((previous) => {
                 const next = !previous
@@ -1044,129 +1020,43 @@ const Lobby = () => {
                 return next
               })
             }
-            style={{
-              background: '#111',
-              border: '3px solid #6b6b6b',
-              borderRadius: '10px',
-              color: '#fff',
-              fontSize: 'clamp(18px, 2.2vw, 30px)',
-              fontWeight: 700,
-              padding: '12px 10px',
-              cursor: 'pointer',
-            }}
           >
             Sound: {soundEnabled ? 'ON' : 'OFF'}
           </button>
           <button
             type="button"
-            style={{
-              background: '#f20f0f',
-              border: '3px solid #6b6b6b',
-              borderRadius: '10px',
-              color: '#fff',
-              fontSize: 'clamp(18px, 2.2vw, 30px)',
-              fontWeight: 700,
-              padding: '12px 10px',
-              cursor: 'pointer',
-            }}
+            className="lobby-top-btn lobby-top-btn--agents"
+            onClick={() => void handleOpenAgentList()}
           >
             Agent list
           </button>
         </div>
 
         <button
-          className="check-title"
+          className="check-title check-title--hero"
           type="button"
           onClick={openBookingDashboard}
           disabled={!selectedGame}
-          style={{
-            margin: '28px auto 0',
-            width: 'min(900px, 100%)',
-            minHeight: '220px',
-            borderRadius: 0,
-            border: 'none',
-            background: '#000',
-            color: '#ff0f0f',
-            fontSize: 'clamp(44px, 6vw, 84px)',
-            fontWeight: 800,
-            lineHeight: 1.1,
-            letterSpacing: '1px',
-            textShadow: '0 0 18px rgba(255, 0, 0, 0.95)',
-            cursor: selectedGame ? 'pointer' : 'not-allowed',
-            padding: '20px',
-          }}
         >
           CHECK AVAILABLE TICKET
         </button>
 
-        <div
-          style={{
-            margin: '30px auto 0',
-            width: 'min(900px, 100%)',
-            background: '#efefef',
-            borderRadius: '0 0 24px 24px',
-            textAlign: 'center',
-            padding: '24px 12px 34px',
-          }}
-        >
-          <div
-            style={{
-              color: '#000',
-              fontSize: 'clamp(80px, 12vw, 170px)',
-              lineHeight: 1,
-              fontWeight: 500,
-            }}
-          >
-            {digitalCountdown}
-          </div>
-          <div
-            style={{
-              marginTop: '18px',
-              color: '#111',
-              fontSize: 'clamp(30px, 4.2vw, 54px)',
-              fontWeight: 500,
-              lineHeight: 1.1,
-            }}
-          >
+        <div className="lobby-countdown-card">
+          <div className="lobby-countdown-card__clock">{digitalCountdown}</div>
+          <div className="lobby-countdown-card__date">
             {selectedGame ? `${formatDate(selectedGame.date)} ${formatClock(selectedGame.date)}` : '--/--/---- --:--:--'}
           </div>
         </div>
 
-        <div
-          style={{
-            margin: '12px auto 0',
-            width: 'min(900px, 100%)',
-            borderRadius: '12px',
-            border: '2px solid #6b6b6b',
-            background: '#ffffff',
-            color: '#111',
-            textAlign: 'center',
-            padding: '10px 12px',
-            fontWeight: 700,
-            fontSize: 'clamp(16px, 2vw, 28px)',
-          }}
-        >
+        <div className="lobby-status-pill">
           Game Status: {selectedGame?.status ?? 'NO GAME'}
         </div>
 
         <button
           type="button"
+          className="lobby-enter-live-cta"
           onClick={handleEnterLiveGame}
           disabled={!selectedGame}
-          style={{
-            margin: '10px auto 0',
-            width: 'min(900px, 100%)',
-            border: 'none',
-            borderRadius: '12px',
-            background: '#111',
-            color: '#fff',
-            textAlign: 'center',
-            padding: '12px 14px',
-            fontWeight: 800,
-            fontSize: 'clamp(18px, 2.1vw, 30px)',
-            cursor: selectedGame ? 'pointer' : 'not-allowed',
-            opacity: selectedGame ? 1 : 0.6,
-          }}
         >
           ENTER LIVE GAME
         </button>
@@ -1204,18 +1094,18 @@ const Lobby = () => {
         )}
 
         {bookingNotice && !showBookingDashboard && (
-          <div
-            style={{
-              marginTop: '10px',
-              padding: '10px 12px',
-              borderRadius: '8px',
-              border: '1px solid #d7d7d7',
-              background: '#fff',
-              color: '#111',
-              fontWeight: 600,
-            }}
-          >
-            {bookingNotice}
+          <div className="lobby-notice-card">
+            <div>{bookingNotice}</div>
+            {pendingWhatsappUrl && (
+              <a
+                href={pendingWhatsappUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="lobby-whatsapp-cta"
+              >
+                Send Payment Proof on WhatsApp
+              </a>
+            )}
           </div>
         )}
 
@@ -1390,9 +1280,21 @@ const Lobby = () => {
                       color: '#f2edff',
                       fontWeight: 600,
                       fontSize: '14px',
+                      display: 'grid',
+                      gap: '8px',
                     }}
                   >
-                    {bookingNotice}
+                    <div>{bookingNotice}</div>
+                    {pendingWhatsappUrl && (
+                      <a
+                        href={pendingWhatsappUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="lobby-whatsapp-cta"
+                      >
+                        Send Payment Proof on WhatsApp
+                      </a>
+                    )}
                   </div>
                 )}
 
@@ -1530,14 +1432,7 @@ const Lobby = () => {
                   {bookingInProgress ? 'BOOKING...' : 'BOOK NOW'}
                 </button>
 
-                <div
-                  style={{
-                    marginTop: '10px',
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-                    gap: '10px',
-                  }}
-                >
+                <div className="lobby-booking-stats">
                   <div
                     style={{
                       border: '2px solid #ff1f1f',
@@ -1584,6 +1479,88 @@ const Lobby = () => {
                     <div style={{ fontSize: 'clamp(20px, 2.3vw, 34px)' }}>{fullsheetBookedCount}</div>
                   </div>
                 </div>
+              </div>
+            </section>
+          </div>
+        )}
+        {showAgentListModal && (
+          <div
+            className="lobby-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Agents and Support"
+            onClick={() => setShowAgentListModal(false)}
+          >
+            <section className="lobby-agent-modal" onClick={(event) => event.stopPropagation()}>
+              <header className="lobby-agent-modal__header">
+                <h2>Authorized Agents</h2>
+                <button
+                  type="button"
+                  onClick={() => setShowAgentListModal(false)}
+                  aria-label="Close agent list"
+                >
+                  ✕
+                </button>
+              </header>
+              <div className="lobby-agent-modal__body">
+                {loadingAgents ? (
+                  <p>Loading agents...</p>
+                ) : publicAgents.length === 0 && !supportContact ? (
+                  <p>No active agents listed right now.</p>
+                ) : (
+                  <ul className="lobby-agent-list">
+                    {publicAgents.map((agent) => {
+                      const digits = normalizeWhatsAppNumber(agent.whatsapp_number)
+                      const canChat = hasValidCountryCode(digits)
+                      const msg = encodeURIComponent(
+                        `Hello ${agent.name}, I want to book tickets for ${gameDisplayName}.`,
+                      )
+                      return (
+                        <li key={agent.id} className="lobby-agent-row">
+                          <div>
+                            <strong>{agent.name}</strong>
+                            <span>{agent.whatsapp_number}</span>
+                          </div>
+                          {canChat && (
+                            <a
+                              href={`https://api.whatsapp.com/send?phone=${digits}&text=${msg}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="lobby-agent-whatsapp"
+                            >
+                              WhatsApp
+                            </a>
+                          )}
+                        </li>
+                      )
+                    })}
+                    {supportContact &&
+                      !publicAgents.some(
+                        (a) =>
+                          normalizeWhatsAppNumber(a.whatsapp_number) ===
+                          normalizeWhatsAppNumber(supportContact.whatsapp_number),
+                      ) && (
+                        <li className="lobby-agent-row">
+                          <div>
+                            <strong>{supportContact.name} (Support)</strong>
+                            <span>{supportContact.whatsapp_number}</span>
+                          </div>
+                          {canContactSupport && (
+                            <a
+                              href={`https://api.whatsapp.com/send?phone=${supportDigits}&text=${encodeURIComponent(
+                                `Hello ${supportContact.name}, I need help with ${gameDisplayName}.`,
+                              )}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="lobby-agent-whatsapp"
+                            >
+                              WhatsApp
+                            </a>
+                          )}
+                        </li>
+                      )}
+                  </ul>
+                )}
               </div>
             </section>
           </div>

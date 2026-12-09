@@ -6,7 +6,7 @@ export const maleDeepVoiceProfile: VoiceProfile = {
     /(david|daniel|alex|fred|google uk english male|microsoft david|microsoft mark|male)/i,
   resolveSpeechText: (_number, baseText) => baseText,
   resolveStyle: () => ({
-    rate: 0.96,
-    pitch: 0.72,
+    rate: 1.05,
+    pitch: 0.78,
   }),
 }

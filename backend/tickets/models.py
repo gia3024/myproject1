@@ -2,10 +2,11 @@ import uuid
 
 from django.db import models
 
+from common.models import TenantScopedModel
 from games.models import Game
 
 
-class Ticket(models.Model):
+class Ticket(TenantScopedModel):
     class TicketType(models.TextChoices):
         RANDOM = "RANDOM", "Random"
         HALF_SHEET = "HALF_SHEET", "Half Sheet"
@@ -40,7 +41,7 @@ class Ticket(models.Model):
         return f"{self.game_id} - {self.ticket_number}"
 
 
-class Booking(models.Model):
+class Booking(TenantScopedModel):
     class BookingType(models.TextChoices):
         RANDOM = "random", "Random"
         HALF_SHEET = "halfsheet", "Half Sheet"
